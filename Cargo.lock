@@ -513,6 +513,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cubecast"
+version = "0.1.0"
+dependencies = [
+ "ontology-api",
+ "ontology-application",
+ "ontology-classify",
+ "ontology-core",
+ "ontology-datacatalog",
+ "ontology-document",
+ "ontology-embedding",
+ "ontology-graph",
+ "ontology-import",
+ "ontology-inference",
+ "ontology-mcp",
+ "ontology-mineru",
+ "ontology-owl",
+ "ontology-project",
+ "ontology-rdf",
+ "ontology-registry",
+ "ontology-skos",
+ "tokio",
+]
+
+[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1470,6 +1494,23 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+]
+
+[[package]]
+name = "ontology-datacatalog"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "ontology-core",
+ "ontology-rdf",
+ "oxiri",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

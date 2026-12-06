@@ -1,0 +1,86 @@
+[package]
+name = "cubecast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Embeddable RDF/OWL/SKOS ontology engine: storage, schema management, classification, inference, and an application service"
+readme = "README.md"
+repository = "https://github.com/mfrager/cubecast"
+keywords = ["rdf", "owl", "skos", "sparql", "ontology"]
+categories = ["database", "science"]
+
+[features]
+default = ["application"]
+
+# Always available: `cubecast::core` re-exports the domain model and traits.
+# Each of the following enables one subsystem of the engine.
+storage = ["dep:ontology-rdf"]
+datacatalog = ["dep:ontology-datacatalog"]
+graph = ["dep:ontology-graph", "storage"]
+owl = ["dep:ontology-owl"]
+skos = ["dep:ontology-skos"]
+classify = ["dep:ontology-classify"]
+embedding = ["dep:ontology-embedding"]
+inference = ["dep:ontology-inference"]
+import = ["dep:ontology-import"]
+registry = ["dep:ontology-registry", "storage"]
+project = ["dep:ontology-project"]
+document = ["dep:ontology-document"]
+mineru = ["dep:ontology-mineru", "document"]
+
+# The shared application service and the `Cubecast` engine type. Pulls in
+# every subsystem because the service dispatches every command family.
+application = [
+    "dep:ontology-application",
+    "storage",
+    "datacatalog",
+    "graph",
+    "owl",
+    "skos",
+    "classify",
+    "embedding",
+    "inference",
+    "import",
+    "registry",
+    "project",
+    "document",
+    "mineru",
+]
+
+# Optional transports for programs that embed a server.
+http = ["dep:ontology-api", "application"]
+mcp = ["dep:ontology-mcp", "application"]
+
+# Link MinerU's Python adapter (`ontology-mineru`/`python`).
+python = ["ontology-mineru/python"]
+
+[dependencies]
+ontology-core.workspace = true
+ontology-rdf = { workspace = true, optional = true }
+ontology-datacatalog = { workspace = true, optional = true }
+ontology-graph = { workspace = true, optional = true }
+ontology-owl = { workspace = true, optional = true }
+ontology-skos = { workspace = true, optional = true }
+ontology-classify = { workspace = true, optional = true }
+ontology-embedding = { workspace = true, optional = true }
+ontology-inference = { workspace = true, optional = true }
+ontology-import = { workspace = true, optional = true }
+ontology-registry = { workspace = true, optional = true }
+ontology-project = { workspace = true, optional = true }
+ontology-document = { workspace = true, optional = true }
+ontology-mineru = { workspace = true, optional = true }
+ontology-application = { workspace = true, optional = true }
+ontology-api = { workspace = true, optional = true }
+ontology-mcp = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[[test]]
+name = "library"
+path = "tests/library.rs"
+required-features = ["application"]
+
+[lints]
+workspace = true

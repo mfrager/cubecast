@@ -1,0 +1,24 @@
+[package]
+name = "ontology-datacatalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RDF data catalog: catalog files, storage adapters, resource mappings, and policy evaluation"
+
+[dependencies]
+ontology-core.workspace = true
+ontology-rdf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+oxiri.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

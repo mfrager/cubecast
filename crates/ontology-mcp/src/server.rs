@@ -381,6 +381,7 @@ fn error_kind(error: &Error) -> &'static str {
         Error::Update { .. } => "update",
         Error::NotFound { .. } => "not_found",
         Error::Conflict { .. } => "conflict",
+        Error::AccessDenied { .. } => "access_denied",
         Error::Validation { .. } => "validation",
         Error::Invalid { .. } => "invalid_request",
         Error::Config { .. } => "config",

@@ -289,6 +289,7 @@ persistent store has no path.
 | `Update` | SPARQL update failure | 400 |
 | `NotFound` | Missing resource | 404 |
 | `Conflict` | Duplicate or conflicting state | 409 |
+| `AccessDenied` | Authenticated principal lacks access | 403 |
 | `Validation` | Domain rule violation | 400 |
 | `Invalid` | Invalid request shape | 400 |
 | `Config` | Invalid configuration | 400 |

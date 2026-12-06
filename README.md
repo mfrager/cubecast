@@ -11,6 +11,7 @@ with read-only defaults, explicit destructive/external gates, and audit logging.
 
 ```
 crates/
+  cubecast/              library facade: feature-gated modules, prelude, Cubecast engine
   ontology-core/         domain types, ids, namespaces, graphs, config, traits
   ontology-rdf/          Oxigraph adapter: quads, SPARQL, transactions, formats
   ontology-owl/          OWL classes, properties, restrictions, validation, versions
@@ -85,6 +86,40 @@ Connection settings come from `--server`, `--api-key`, `ONTO_SERVER`,
 `ONTO_API_KEY`, or named profiles in `~/.config/onto/cli.toml`
 (`ONTO_CLI_CONFIG` overrides the path). Results render as JSON, YAML, or a
 table (`--output`); `--dry-run` prints the command without sending it.
+
+## Library
+
+`cubecast` is the crate other Rust programs depend on. It re-exports every
+subsystem as a feature-gated module and adds a `Cubecast` engine type that
+opens a store and exposes the shared application service.
+
+```toml
+[dependencies]
+cubecast = { path = "crates/cubecast" }
+```
+
+```rust
+use cubecast::core::command::{Command, RdfCommand};
+use cubecast::Cubecast;
+
+let engine = Cubecast::in_memory()?;
+let result = engine
+    .execute(Command::Rdf(RdfCommand::Query {
+        sparql: "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10".to_owned(),
+    }))
+    .await?;
+```
+
+Use `Cubecast::open(path)` for a persistent store, `Cubecast::from_config` for
+the full server configuration, or `Cubecast::from_store` with a custom
+`RdfStore`. Lean builds set `default-features = false` and pick layers such as
+`storage`, `owl`, and `skos`; `http` and `mcp` add the optional transports.
+The `datacatalog` module adds RDF catalog files, host and S3-reference storage
+adapters, external resource mappings, and policy-checked resource resolution; see
+[crates/ontology-datacatalog/README.md](crates/ontology-datacatalog/README.md).
+See [crates/cubecast/README.md](crates/cubecast/README.md) for the guide and
+[crates/cubecast/infodocs/FEATURES.md](crates/cubecast/infodocs/FEATURES.md)
+for the full reference.
 
 ## MCP
 

@@ -33,7 +33,7 @@ fn status_for(error: &Error) -> StatusCode {
         Error::Python { .. } => StatusCode::SERVICE_UNAVAILABLE,
         Error::NotFound { .. } => StatusCode::NOT_FOUND,
         Error::Conflict { .. } => StatusCode::CONFLICT,
-        Error::GraphReadOnly { .. } => StatusCode::FORBIDDEN,
+        Error::AccessDenied { .. } | Error::GraphReadOnly { .. } => StatusCode::FORBIDDEN,
         Error::Unsupported { .. } => StatusCode::NOT_IMPLEMENTED,
         Error::StoreOpen { .. }
         | Error::Storage { .. }
@@ -56,6 +56,7 @@ fn kind_for(error: &Error) -> &'static str {
         Error::Update { .. } => "update",
         Error::NotFound { .. } => "not_found",
         Error::Conflict { .. } => "conflict",
+        Error::AccessDenied { .. } => "access_denied",
         Error::Validation { .. } => "validation",
         Error::Invalid { .. } => "invalid_request",
         Error::Config { .. } => "config",
@@ -115,6 +116,15 @@ mod tests {
             }),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+        assert_eq!(
+            status_for(&Error::AccessDenied {
+                principal: Some("urn:example:user".to_owned()),
+                action: "read".to_owned(),
+                resource: "urn:example:data".to_owned(),
+                reason: "no grant".to_owned(),
+            }),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]
@@ -132,6 +142,15 @@ mod tests {
                 detail: "request".to_owned(),
             }),
             "invalid_request"
+        );
+        assert_eq!(
+            kind_for(&Error::AccessDenied {
+                principal: None,
+                action: "read".to_owned(),
+                resource: "urn:example:data".to_owned(),
+                reason: "no principal".to_owned(),
+            }),
+            "access_denied"
         );
     }
 

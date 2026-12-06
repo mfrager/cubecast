@@ -1,8 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/cubecast",
     "crates/ontology-core",
     "crates/ontology-rdf",
+    "crates/ontology-datacatalog",
     "crates/ontology-graph",
     "crates/ontology-owl",
     "crates/ontology-skos",
@@ -67,8 +69,10 @@ oxigraph = { git = "https://github.com/mfrager/oxigraph", branch = "basenote", d
 spargebra = { git = "https://github.com/mfrager/oxigraph", branch = "basenote", package = "spargebra" }
 
 # Internal crates
+cubecast = { path = "crates/cubecast" }
 ontology-core = { path = "crates/ontology-core" }
 ontology-rdf = { path = "crates/ontology-rdf" }
+ontology-datacatalog = { path = "crates/ontology-datacatalog" }
 ontology-graph = { path = "crates/ontology-graph" }
 ontology-owl = { path = "crates/ontology-owl" }
 ontology-skos = { path = "crates/ontology-skos" }

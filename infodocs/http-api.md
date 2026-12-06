@@ -227,7 +227,7 @@ The exact `CommandResult` tags are documented in [core-domain.md](core-domain.md
 | Invalid IRI, prefix, validation, parse, query, update, config, invalid request, graph registry | 400 |
 | NotFound | 404 |
 | Conflict | 409 |
-| GraphReadOnly | 403 |
+| GraphReadOnly, AccessDenied | 403 |
 | Extraction | 422 |
 | Python | 503 |
 | Unsupported | 501 |

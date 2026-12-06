@@ -90,6 +90,22 @@ pub enum Error {
         id: String,
     },
 
+    /// An authenticated principal is not allowed to perform an action.
+    #[error(
+        "access denied for {principal} to {action} {resource}: {reason}",
+        principal = principal.as_deref().unwrap_or("anonymous")
+    )]
+    AccessDenied {
+        /// Authenticated principal, when there was one.
+        principal: Option<String>,
+        /// Requested action.
+        action: String,
+        /// Target resource.
+        resource: String,
+        /// Why the decision was denied.
+        reason: String,
+    },
+
     /// A domain invariant was violated.
     #[error("validation failed: {detail}")]
     Validation {
