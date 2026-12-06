@@ -58,6 +58,15 @@ governs. Earlier notes remain useful rationale but are not normative.
   snapshots, provenance, and status.
 - **Scenario**: an executable semantic test case with ontology, dataset,
   entailment profile, queries, expected answers, and evidence contracts.
+- **agentstream**: the sole LLM interface (`~/Scripts/agentstream`, crate
+  `agentstream` v2.0.0). Provides `LLMBackend`, `BackendRequest` /
+  `BackendResponse`, `AgentStream` / `AgentConfig`, `BackendFactory`, and
+  message/tool/event-log types. No other LLM client is used.
+- **LlmConnection**: a struct holding one optional `Arc<dyn LLMBackend>`
+  plus model/defaults and an `LlmOrigin` flag (`Disabled` by default,
+  `Internal` when cubecast builds the backend from its own `[llm]` config,
+  `External` when the library consumer injects the backend). The flag
+  records origin only; enabled-vs-disabled is `backend.is_some()`.
 
 ### 0.5 Non-goals declared explicitly
 
@@ -70,7 +79,8 @@ The system does not:
   operators that reproduce many architectures.
 - Require a large language model for retrieval, ranking, traversal,
   inference, fusion, rendering, or verification. LLMs are optional adapters
-  at constrained boundaries.
+  at constrained boundaries, and every LLM call goes through agentstream.
+  Cubecast never adds a second LLM client beside agentstream.
 - Infer ownership or containment from co-occurring contextual references.
   Workspace, application, and project are independent dimensions.
 - Silently overwrite sources, documents, or authoritative knowledge.
@@ -124,7 +134,13 @@ The system does not:
 9. **Immutable execution history.** Runs preserve effective context, inputs,
    versions, and outputs.
 10. **Composable systems.** Abstract interfaces are independent of stores,
-    vector indexes, and model providers.
+    vector indexes, and model providers. The only model-provider interface
+    is agentstream (`LLMBackend`, crate `agentstream` v2.0.0); swapping
+    providers means swapping the injected agentstream backend, never the
+    GraphRAG traits. GraphRAG defines no `CompletionRequest`, no
+    `Embedder`, and no `LanguageModel` trait of its own: embeddings reuse
+    `ontology-embedding::EmbeddingProvider`, completions go through the
+    single `AgentStreamLanguageModel` adapter below.
 11. **Incremental execution.** Completed artifacts and stages are reusable
     when inputs and versions are unchanged.
 12. **Minimal surface.** Contextual references provide flexibility without
@@ -140,7 +156,9 @@ The system does not:
 17. **Rendering independent.** The same evidence renders as Turtle, JSON,
     tables, trees, summaries, or chunk text without re-retrieval.
 18. **LLM optional at every stage.** Complete retrieval and reasoning runs
-    with no LLM calls.
+    with no LLM calls. `LlmConnection::disabled()` is the default; setting
+    origin `Internal` (from `[llm]`) or `External` (injected backend) only
+    adds optional adapters, never required calls.
 19. **Exactness includes abstention.** Ambiguous or unsupported questions
     abstain rather than guess.
 20. **Never self-certify.** The system under test never generates its own
@@ -191,6 +209,19 @@ Lean builds select only `storage`, `owl`, `skos`, `context`, `retrieval`,
 or other subsets. Transports (`http`, `mcp`) remain optional and contain
 no domain logic.
 
+LLM access is a separate additive feature `llm` that depends on the
+`agentstream` crate (`~/Scripts/agentstream`, v2.0.0, path + version
+pinned in `cubecast/Cargo.toml`; `Internal` construction requires the
+agentstream `openai-backend` cargo feature, tool use requires its tool
+types, event-log types are referenced by id only and never duplicated
+into runs). Without `llm`, all GraphRAG traits compile and run
+deterministically with `LlmConnection::disabled()`. With `llm`, cubecast
+holds one `LlmConnection` struct (optional `Arc<dyn LLMBackend>` +
+model/defaults + `LlmOrigin` flag): built from `[llm]` config or injected
+by the library consumer (see 18.9 and 34.4). No feature ever introduces a
+non-agentstream LLM client, and GraphRAG defines no parallel
+`Embedder` / `LanguageModel` traits.
+
 ### 2.2 Reuse of existing subsystems
 
 - **Storage**: `RdfStore` / `OxigraphStore`, quads, SPARQL query/update,
@@ -219,6 +250,15 @@ no domain logic.
   runs. GraphRAG adds representation and segment layers on top.
 - **Application service**: `ApplicationService::execute(Command)` remains
   the single dispatch path. HTTP, CLI, and MCP translate to `Command`.
+- **LLM**: no cubecast-native LLM client and no cubecast-native
+  `Embedder` / `LanguageModel` traits. The `llm` feature re-exports
+  agentstream neutral types verbatim (`LLMBackend`, `BackendRequest` /
+  `BackendResponse` / `BackendChunk`, `AgentConfig` / `AgentStream` /
+  `AgentResponse`, `BackendFactory`, message / `Tool` / event-log types)
+  and exposes exactly one adapter (`AgentStreamLanguageModel`, see
+  18.8). Embeddings reuse `ontology-embedding::EmbeddingProvider`.
+  Provider specifics (OpenAI-compatible backend, base URL, key, timeout)
+  live only inside the agentstream backend instance.
 - **Jobs**: `JobManager` executes long ingestion, embedding, inference,
   indexing, and evaluation workloads asynchronously.
 
@@ -267,6 +307,9 @@ with `operation`, `affected`, and optional `message`.
 - Reserved graphs in `GraphKind` are additive only.
 - `Cubecast::in_memory`, `open`, `from_config`, and `from_store` retain
   signatures. GraphRAG configuration sections default to disabled or empty.
+  LLM injection is purely additive via `with_llm_backend(backend, model)`
+  / `with_llm_defaults(max_tokens, temperature)` builders (see 34.4);
+  existing constructors default to `LlmConnection::disabled()`.
 - Namespace built-ins are unchanged; GraphRAG adds `cc:` for Cubecast
   contextual resources under `https://cubecast.dev/ontology/`.
 
@@ -1655,7 +1698,10 @@ pub enum ScoreKind {
 
 ## 18. Abstract component interfaces
 
-Eight primary traits. Everything else is an optional capability or adapter.
+Seven primary traits: `KnowledgeStore`, `Retriever`, `Ranker`,
+`Reasoner`, `Organizer`, `ContextRenderer`, `Generator` (18.1-18.7).
+Everything else in 18.8 is a supporting capability or the single
+agentstream adapter — not a second family of model traits.
 
 ### 18.1 KnowledgeStore
 
@@ -1763,11 +1809,13 @@ RDF, labeled-edge, JSON, table, tree, community, chunk, and logical
 renderers. Same evidence renders many ways without re-retrieval, enabling
 evaluation of input formats.
 
-### 18.7 Generator
+### 18.7 Generator (unary + streaming)
 
 ```rust
 pub trait Generator: Send + Sync {
     async fn generate(&self, query: &QueryRequest, context: &RenderedContext, ctx: &GenerationContext) -> Result<GenerationOutput>;
+    async fn generate_stream(&self, query: &QueryRequest, context: &RenderedContext, ctx: &GenerationContext)
+        -> Result<GenerationStream>;
 }
 
 pub struct GenerationOutput {
@@ -1776,26 +1824,97 @@ pub struct GenerationOutput {
     pub usage: TokenUsage,
     pub metadata: Metadata,
 }
+
+// Streaming path is mandatory, not optional. `generate` is defined as
+// collect(`generate_stream`) plus verification; transports that need
+// tokens-early (HTTP SSE, MCP streaming, CLI `--stream`) call
+// `generate_stream` directly over the same budgets and citations.
+pub struct GenerationStream {
+    pub chunks: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<agentstream::backends::BackendChunk>> + Send>>,
+    pub citations: Vec<Citation>,
+    pub evidence_ids: Vec<String>,
+}
 ```
 
 Normal LLM generation, structured JSON, constrained decoding, and
 deterministic answers. Deterministic generation (templates over verified
-bindings) requires no model.
+bindings) requires no model and its `generate_stream` yields one final
+`BackendChunk`-shaped text delta followed by end-of-stream so callers
+never branch on LLM-vs-template.
 
-### 18.8 Supporting capabilities
+Streaming rules:
+
+- Unary = collect stream. The adapter builds one `BackendRequest` from
+  `RenderedContext` + `GenerationContext` (model, system prompt id,
+  `max_tokens`, `temperature`, `output_schema` for JSON, `tools` for
+  tool use, `stream = true`) and calls
+  `LLMBackend::stream_complete(request, abort)`. Each yielded
+  `BackendChunk { delta, thinking_delta, tool_call_delta, usage_so_far }`
+  is forwarded; the final accumulated text + `tool_calls` +
+  `parsed_data` + `usage` become `GenerationOutput`.
+- Conversational turns use a fresh `AgentStream` per call
+  (`AgentStream::new(AgentConfig::new(model, max_tokens), backend)` +
+  `send_streaming(..)`); single-shot structured calls use
+  `backend.stream_complete(..)` directly. `AgentStream` history is never
+  shared across runs or stages.
+- Cancellation and budgets flow through agentstream's abort signal:
+  `GenerationContext` carries run/stage ids, token budget, timeout, and
+  an abort handle; dropping the stream drops the LLM call; partial text
+  is never committed as an answer without verification (see 26).
+- `usage` (tokens/cost/latency from the terminal `BackendChunk` /
+  `BackendResponse::usage`) is recorded on the run; secrets never are.
+
+### 18.8 Supporting capabilities (agentstream verbatim, no parallel traits)
+
+All language-model traffic goes through the `agentstream` crate
+(`~/Scripts/agentstream`, `agentstream` v2.0.0, pinned). Cubecast defines
+no `CompletionRequest` / `Completion`, no `Embedder`, no `LanguageModel`
+trait of its own, and depends on no provider SDK:
+
+- Embeddings reuse `ontology-embedding::EmbeddingProvider::embed`
+  (`&[String] -> Vec<Vec<f32>>`) and `VectorIndex`. GraphRAG adds chunk,
+  relation, community, and tree embedding *inputs* behind the same
+  traits, never a new `Embedder` trait.
+- Completions go through exactly one adapter type below. Components that
+  need a model hold `AgentStreamLanguageModel`, never a provider SDK
+  type and never a second trait object.
+- agentstream vocabulary is reused verbatim, not wrapped:
+  `BackendRequest { messages, model, system, max_tokens, temperature,
+  stream, output_schema, output_schema_name, output_schema_checksum,
+  tools }` -> `BackendResponse { text, finish_reason, usage, thinking,
+  tool_calls, parsed_data }`, streamed as `BackendChunk` deltas;
+  `AgentConfig::new(model, max_tokens).with_temperature(..)` carries
+  per-call defaults; `BackendFactory::openai_from_env(120)` /
+  `openai_explicit(..)` / `openai_config(..)` build the standard backend;
+  message / context / `Tool` / event-log types are used as-is.
+- agentstream event log is a transport detail, not the run record: the
+  authoritative history is the cubecast `Run` (see 29). Adapters may keep
+  agentstream's per-call log for debugging but must reference it by id;
+  they never duplicate run provenance into it or vice versa.
 
 ```rust
-pub trait Embedder: Send + Sync {
-    async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>>;
+// Sole LLM adapter. `connection` is cloned from `Cubecast`; `None`
+// backend inside it means LLM-disabled (see 18.9).
+#[derive(Clone)]
+pub struct AgentStreamLanguageModel {
+    pub connection: LlmConnection,
 }
 
-pub trait LanguageModel: Send + Sync {
-    async fn complete(&self, request: CompletionRequest) -> Result<Completion>;
+impl AgentStreamLanguageModel {
+    pub async fn complete(&self, request: agentstream::backends::BackendRequest,
+        abort: &agentstream::backends::AbortSignal) -> Result<agentstream::backends::BackendResponse>;
+    pub async fn stream_complete(&self, request: agentstream::backends::BackendRequest,
+        abort: &agentstream::backends::AbortSignal)
+        -> Result<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<agentstream::backends::BackendChunk>> + Send>>>;
+    pub fn fresh_conversation(&self, max_tokens: u32) -> Result<agentstream::AgentStream>;
 }
 
 pub trait Tokenizer: Send + Sync {
     fn count(&self, text: &str) -> TokenCount;
 }
+// Local token counting only (budget enforcement before any LLM call).
+// Never an LLM call itself; provider-exact counts come from
+// `BackendResponse::usage` after the fact.
 
 pub trait GraphView: Send + Sync {
     fn nodes(&self) -> Box<dyn Iterator<Item = NodeView> + '_>;
@@ -1807,9 +1926,84 @@ pub trait GraphAlgorithm: Send + Sync {
 }
 ```
 
-No per-model-family traits. Providers are adapters. Algorithms operate on
-`GraphView`, not concrete databases; an RDF adapter exposes Oxigraph
-through `GraphView` while preserving statement IDs and provenance.
+No per-model-family traits. Providers are agentstream backends behind
+`Arc<dyn LLMBackend>`. Algorithms operate on `GraphView`, not concrete
+databases; an RDF adapter exposes Oxigraph through `GraphView` while
+preserving statement IDs and provenance.
+
+### 18.9 LlmConnection: one struct + origin flag
+
+One struct owns every LLM decision — no payload-carrying enum. It lives
+beside `Cubecast` / `ApplicationService` under the `llm` feature and is
+disabled unless the operator or embedding program opts in.
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LlmOrigin { Disabled, Internal, External }
+// Origin only: where the handle came from. Never matched for behavior
+// except diagnostics and precedence (`External` overrides `[llm]`).
+
+#[derive(Clone)]
+pub struct LlmConnection {
+    pub backend: Option<std::sync::Arc<dyn agentstream::backends::LLMBackend>>,
+    pub model: String,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub origin: LlmOrigin,
+}
+
+impl LlmConnection {
+    pub fn disabled() -> Self;
+    pub fn is_enabled(&self) -> bool { self.backend.is_some() }
+}
+// `is_enabled()` (i.e. `backend.is_some()`) is the only behavior gate.
+// `origin` is metadata: `Internal` means built by cubecast from `[llm]`
+// via `BackendFactory`; `External` means injected via `with_llm_backend`.
+```
+
+Rules:
+
+- Default is `LlmConnection::disabled()` (`backend: None`,
+  `origin: Disabled`). All LLM-backed adapters
+  (`AgentStreamLanguageModel`, LLM-assisted `Reasoner`, LLM `Generator`,
+  LLM-assisted builders, LLM-as-judge scorers) return `Error::Unavailable`
+  / fall back to deterministic behavior when `!is_enabled()`. No env var
+  is read, no network call is made, no key is required.
+- Optional internal connection: enabled only by explicit `[llm]` config
+  (`enabled = true`, `model`, credentials by handle/env). Construction uses
+  `BackendFactory::openai_from_env`, `openai_explicit`, or `openai_config`.
+  The resolved backend plus model/defaults become an `LlmConnection`
+  with `origin: Internal`, cloned into every per-operation
+  `AgentStreamLanguageModel`.
+- Consumer-injected instance: the embedding program builds any
+  `Arc<dyn LLMBackend>` (OpenAI-compatible, mock, custom `LLMBackend`
+  impl, DSPy/logging wrappers) and passes it with
+  `Cubecast::with_llm_backend(backend, model)` plus optional
+  `Cubecast::with_llm_defaults(max_tokens, temperature)`. This stores an
+  `LlmConnection` with `origin: External` and overrides any `[llm]`
+  config. The consumer retains ownership of keys, base URLs, timeouts,
+  and backend lifecycle; cubecast only clones the `Arc`.
+- No global singleton. The struct lives on `Cubecast` /
+  `ApplicationService` and is cloned per `Command` execution, per DAG
+  stage, and per run. Forked runs share the `Arc`, never a mutable
+  `AgentStream`: each LLM turn constructs a short-lived `AgentStream`
+  (`AgentStream::new(AgentConfig::new(model, max_tokens), backend.clone())`
+  + `set_system(..)` + `send(..)` / `send_messages(..)` /
+  `send_streaming(..)`) or calls `backend.complete` /
+  `backend.stream_complete(BackendRequest { stream, .. }, abort)` directly.
+- Structured output always sets `output_schema` (+ name/checksum) on
+  `BackendRequest` and reads `parsed_data`; free-text verbalization uses
+  plain `messages` + `system`. Tool use passes `agentstream::tools::Tool`
+  definitions and reads `tool_calls`. Streaming sets `stream: true` and
+  consumes `BackendChunk`s (see 18.7).
+- Budgets and provenance: every LLM call carries model id, token budget,
+  temperature, system prompt id, and run/stage ids into the run record;
+  `BackendResponse::usage` / terminal-chunk usage (tokens/cost/latency)
+  is recorded. Secrets (API keys, base URLs) are referenced by handle
+  only and never written to runs, artifacts, logs, or evidence.
+- Transports (CLI/HTTP/MCP) never accept raw keys. They accept model,
+  budget, and temperature overrides within the active connection; key/base-URL
+  provisioning stays in server config or the injected handle.
 
 ---
 
@@ -2347,7 +2541,11 @@ oracle never share a planner; shared bugs would hide.
 - Logical-form execution over bindings.
 - Temporal reasoning over valid/observation time.
 - Provenance-aware derivation tracing.
-- LLM-assisted reasoning only as optional adapter with validated output.
+- LLM-assisted reasoning only as optional agentstream adapter with validated
+  output: `AgentStreamLanguageModel` holding an `LlmConnection`; disabled
+  (`backend: None`) by default, `Error::Unavailable` when not enabled.
+  Embeddings for retrieval stay on `EmbeddingProvider`, never on the LLM
+  adapter.
 
 Derived facts identify asserted supports, axioms, and rules. Explanations
 are structured, not prose-only.
@@ -2378,14 +2576,22 @@ TrustGraph-style edge selection and label mapping live here.
 `RenderedContext` carries content, token count, citations, and evidence
 IDs. Token budgets enforced before generation.
 
-### 25.3 Generation
+### 25.3 Generation (agentstream-backed, streaming-first)
 
+- LLM generation, when enabled, is `Generator::generate_stream` over
+  agentstream: one `BackendRequest` built from the `RenderedContext`
+  (`model`, system prompt id, `max_tokens`, `temperature`,
+  `output_schema` for JSON, `tools` for tool use, `stream: true`) sent
+  via `LLMBackend::stream_complete(request, abort)` or a fresh
+  `AgentStream::send_streaming(..)` per turn. `generate` collects the
+  same stream; transports (HTTP SSE, MCP streaming, CLI `--stream`)
+  forward `BackendChunk` deltas directly. Shared history is never reused.
 - Deterministic templates over verified bindings where possible (no model).
 - Structured JSON and constrained decoding where schemas required.
 - Compact instruct models for constrained verbalization; larger models only
   as fallback with explicit policy.
 - Every generated claim cites evidence; citations resolve to immutable IDs.
-- Usage (tokens, cost, latency) recorded per run.
+- Usage (tokens, cost, latency from the terminal chunk) recorded per run.
 
 ---
 
@@ -2511,7 +2717,12 @@ pub struct SystemBinding {
 
 Bindings declare versions, budgets, permissions, and fallback policies.
 Swapping a vector backend or LLM provider never changes the abstract
-system.
+system. The LLM side of a binding is a model reference resolved against
+the active `LlmConnection`: the abstract system names a model role, the
+binding supplies `model` + budgets/temperature/schema, and execution
+supplies the backend from the `LlmConnection` (enabled via `[llm]` with
+origin `Internal`, or injected with origin `External`). Code gates on
+`is_enabled()`; the flag records provenance only.
 
 ---
 
@@ -2895,6 +3106,20 @@ default_token_budget = 8000
 router = "rule-based"
 allow_llm_router = false
 
+# Optional internal agentstream connection. Disabled by default.
+# `enabled = false` (or absent) means LlmConnection { backend: None,
+# origin: Disabled }: no env read, no network, LLM adapters fall back.
+# `enabled = true` builds BackendFactory::openai_from_env/openai_config
+# from these fields with origin Internal.
+[llm]
+enabled = false
+model = "gpt-4o-mini"
+max_tokens = 1024
+temperature = 0.7
+timeout_secs = 120
+# base_url unset means provider default; api_key unset means read
+# OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL at construction time.
+
 [query]
 require_citations = true
 allow_abstention = true
@@ -3046,6 +3271,34 @@ families. Custom `RdfStore` implementations work via
 reasoners, renderers, generators, embedders, and models plug in as trait
 adapters without forking the engine.
 
+LLM wiring is additive and agentstream-only (feature `llm`):
+
+```rust
+use std::sync::Arc;
+use agentstream::backends::{BackendFactory, LLMBackend};
+use cubecast::Cubecast;
+
+// 1. No LLM (default): everything runs deterministically.
+let engine = Cubecast::in_memory()?;
+
+// 2. Optional internal connection: cubecast builds the backend from `[llm]`.
+let engine = Cubecast::from_config(&config)?; // honors [llm].enabled
+
+// 3. Consumer-injected agentstream instance (overrides `[llm]`):
+let backend: Arc<dyn LLMBackend> = BackendFactory::openai_from_env(120)?;
+let engine = Cubecast::in_memory()?.with_llm_backend(backend, "gpt-4o-mini");
+// Optional per-call defaults:
+// .with_llm_defaults(max_tokens, temperature)
+```
+
+`with_llm_backend` stores an `LlmConnection` with `origin: External`;
+`from_config` with `[llm].enabled = true` stores one with
+`origin: Internal`. Both clone the same `Arc<dyn LLMBackend>` handle into
+per-operation `AgentStreamLanguageModel` instances; behavior gates only on
+`is_enabled()`, never on the flag. The consumer owns keys, base URLs,
+timeouts, and backend lifecycle. Passing a mock `LLMBackend` impl gives
+hermetic tests with no network.
+
 ---
 
 ## 35. Storage, scaling, and performance
@@ -3083,8 +3336,9 @@ adapters without forking the engine.
 - Workspace/application/project scoping is permission-checked association,
   not filesystem-like nesting. Cross-workspace references allowed only
   with grant.
-- Secrets (source credentials, model keys) referenced by handle, never
-  embedded in runs, artifacts, or logs.
+- Secrets (source credentials, model keys, agentstream API keys / base URLs)
+  referenced by handle, never embedded in runs, artifacts, evidence, or logs.
+  LLM usage (model, tokens, latency) is recorded; key material is not.
 - Audit: every tool/command call loggable as JSONL with principal,
   resolved scope, inputs, and outcome.
 
@@ -3235,12 +3489,14 @@ Retrieval
   Organizer
   Reasoner
   ContextRenderer
-  Generator
-  Embedder
-  LanguageModel
-  Tokenizer
+  Generator // unary + generate_stream over BackendChunk
+  Tokenizer // local counting only
   GraphView
   GraphAlgorithm
+  // No Embedder / LanguageModel traits: embeddings reuse
+  // ontology-embedding::EmbeddingProvider; completions use the single
+  // AgentStreamLanguageModel adapter (18.8) holding an LlmConnection
+  // (optional backend + LlmOrigin flag).
 
 Evaluation
   KnowledgeScenario
@@ -3355,6 +3611,7 @@ interface for contextualized graph data and knowledge.
 | Provenance | Source, derivation, and history of a fact or artifact |
 | Ranker | Relevance operation over evidence |
 | Reasoner | Structured inference producing derived facts |
+| LlmConnection | Struct with optional `Arc<dyn LLMBackend>` + model/defaults + `LlmOrigin` flag (`Disabled` default, `Internal` from `[llm]`, `External` injected); sole LLM path is agentstream |
 | Renderer | Evidence-to-text conversion with citations |
 | Representation | One format of a document as an artifact |
 | Resolved context | Effective scope for an operation |
@@ -3391,6 +3648,11 @@ interface for contextualized graph data and knowledge.
   dispatch, jobs.
 - `ontology-api` / `ontology-cli` / `ontology-mcp`: transports with no
   domain logic.
+- `agentstream` (`~/Scripts/agentstream`, crate `agentstream` v2.0.0) as the
+  sole LLM interface: `LLMBackend`, `BackendRequest` / `BackendResponse` /
+  `BackendChunk`, `AgentStream` / `AgentConfig` / `AgentResponse`,
+  `BackendFactory` / `OpenAiBackend` / `OpenAiBackendConfig`, message /
+  context / tool / event-log types.
 - `design/graphrag/graphrag_cli1.md` for contextual execution and CLI
   shape; composer notes for operators, knowledge engineering,
   co-evolution, benchmarks; mini notes for decision and small-model
