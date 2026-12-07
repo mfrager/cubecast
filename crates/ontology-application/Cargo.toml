@@ -23,9 +23,17 @@ async-trait.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+agentstream.workspace = true
+futures-core.workspace = true
+tokio-stream.workspace = true
 
 [dev-dependencies]
 ontology-rdf.workspace = true
+tempfile.workspace = true
+
+[features]
+# Phase 8: `openai-backend` for `[llm]` Internal construction.
+llm = ["ontology-core/llm"]
 
 [lints]
 workspace = true

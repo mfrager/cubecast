@@ -75,6 +75,9 @@ async fn perform(connection: Connection, action: Action) -> CliResult<()> {
             }
             connection.execute(invocation).await
         }
+        Action::QueryStream { request, options } => {
+            connection.stream_query(&request, &options).await
+        }
         Action::Shell => Err("the shell is already running".into()),
     }
 }

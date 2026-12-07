@@ -85,7 +85,15 @@ impl Cubecast {
         let service = ApplicationService::new(backend.rdf_store())
             .with_namespaces(config.namespace_registry()?)
             .with_semantic_layer(config)?
-            .with_configured_documents(config)?;
+            .with_configured_documents(config)?
+            .with_knowledge_config(&config.knowledge)
+            .with_limits_config(&config.limits)
+            .with_query_config(&config.query)
+            .with_context_config(&config.context)
+            .with_index_config(&config.index)
+            .with_retrieval_config(&config.retrieval)
+            .with_llm_config(&config.llm)?
+            .with_system_config(&config.system)?;
         Ok(Self {
             backend: Some(backend),
             service,
@@ -115,6 +123,37 @@ impl Cubecast {
     #[must_use]
     pub fn store(&self) -> &Arc<dyn RdfStore> {
         self.service.store()
+    }
+
+    /// Injects a consumer-owned agentstream backend (origin `External`).
+    ///
+    /// Overrides any `[llm]` config; the consumer retains keys, base URLs,
+    /// timeouts, and backend lifecycle. Passing a mock `LLMBackend` impl gives
+    /// hermetic tests with no network.
+    #[must_use]
+    pub fn with_llm_backend(
+        mut self,
+        backend: Arc<dyn agentstream::backends::LLMBackend>,
+        model: impl Into<String>,
+    ) -> Self {
+        self.service = self.service.with_llm_backend(backend, model);
+        self
+    }
+
+    /// Overrides the default token budget and temperature for LLM calls.
+    #[must_use]
+    pub fn with_llm_defaults(mut self, max_tokens: u32, temperature: f32) -> Self {
+        self.service = self.service.with_llm_defaults(max_tokens, temperature);
+        self
+    }
+
+    /// Sets the JSONL audit sink: every command is appended with its outcome.
+    ///
+    /// Audit failures are logged but never fail the request.
+    #[must_use]
+    pub fn with_audit_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.service = self.service.with_audit_log(path);
+        self
     }
 
     /// Returns the graph backend when the engine opened its own storage.

@@ -61,6 +61,8 @@ pub const SYSTEM: &str = "urn:onto:system:";
 pub const DATA: &str = "urn:onto:data:";
 /// Default example namespace used by documentation and tests.
 pub const EXAMPLE: &str = "https://example.org/";
+/// Cubecast contextual ontology namespace (`cc:`).
+pub const CC: &str = "https://cubecast.dev/ontology/";
 
 /// Mutable prefix registry with the standard prefixes preloaded.
 ///
@@ -97,6 +99,7 @@ impl NamespaceRegistry {
             ("adms", ADMS),
             ("prof", PROF),
             ("void", VOID),
+            ("cc", CC),
             ("oreg", OREG),
             ("pm", PM),
             ("onto", ONTO),

@@ -8,6 +8,11 @@ use crate::id::Id;
 use crate::namespace::{DATA, SYSTEM};
 
 /// The reserved graph families defined by the system design.
+///
+/// Variants are additive only: existing IRIs never change (Phase 2, §5.1).
+/// The six GraphRAG additions quarantine execution state away from
+/// authoritative knowledge: candidates live in [`GraphKind::Staging`],
+/// never in [`GraphKind::Asserted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GraphKind {
     /// Internal OWL schema describing managed resources.
@@ -24,11 +29,26 @@ pub enum GraphKind {
     Classification,
     /// Source and derivation metadata.
     Provenance,
+    /// Contextual resources: workspaces, applications, projects,
+    /// associations, environments, frames, resolved snapshots (§§3-4).
+    Context,
+    /// Quarantined candidates: extractions, vocabulary/taxonomy/ontology
+    /// proposals, mappings awaiting validation and commit (§§10-13).
+    Staging,
+    /// Index projection descriptors (vectors stay in dedicated indexes).
+    Index,
+    /// Queries, plans, evidence sets, verification reports.
+    Evidence,
+    /// Pipelines, transformations, systems, bindings, runs, artifacts,
+    /// lineage edges.
+    Runs,
+    /// Scenarios, corpora, evaluation reports (use deferred to a future plan).
+    Eval,
 }
 
 impl GraphKind {
     /// Every reserved graph, in design-document order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 13] = [
         Self::Schema,
         Self::Taxonomy,
         Self::External,
@@ -36,6 +56,12 @@ impl GraphKind {
         Self::Inferred,
         Self::Classification,
         Self::Provenance,
+        Self::Context,
+        Self::Staging,
+        Self::Index,
+        Self::Evidence,
+        Self::Runs,
+        Self::Eval,
     ];
 
     /// The local graph name (`schema`, `asserted`, …).
@@ -49,6 +75,12 @@ impl GraphKind {
             Self::Inferred => "inferred",
             Self::Classification => "classification",
             Self::Provenance => "provenance",
+            Self::Context => "context",
+            Self::Staging => "staging",
+            Self::Index => "index",
+            Self::Evidence => "evidence",
+            Self::Runs => "runs",
+            Self::Eval => "eval",
         }
     }
 
@@ -63,6 +95,12 @@ impl GraphKind {
             Self::Inferred => "urn:onto:data:inferred",
             Self::Classification => "urn:onto:data:classification",
             Self::Provenance => "urn:onto:data:provenance",
+            Self::Context => "urn:onto:system:context",
+            Self::Staging => "urn:onto:data:staging",
+            Self::Index => "urn:onto:system:index",
+            Self::Evidence => "urn:onto:data:evidence",
+            Self::Runs => "urn:onto:system:runs",
+            Self::Eval => "urn:onto:system:eval",
         }
     }
 
@@ -99,6 +137,25 @@ impl GraphKind {
     #[must_use]
     pub fn is_data(self) -> bool {
         self.iri_str().starts_with(DATA)
+    }
+
+    /// Whether the graph holds quarantined candidates (never authoritative).
+    ///
+    /// Quad-discipline (§5.2): candidate extractions and unvalidated proposals
+    /// live in [`GraphKind::Staging`] until an explicit validated commit moves
+    /// them to authoritative graphs. Readers must scope authoritative queries
+    /// with `GRAPH <…>` and never union the staging graph implicitly.
+    #[must_use]
+    pub fn is_quarantine(self) -> bool {
+        matches!(self, Self::Staging)
+    }
+
+    /// Whether the graph holds derived (inferred or classified) statements.
+    ///
+    /// Derived facts are never mixed silently with asserted facts (§5.2).
+    #[must_use]
+    pub fn is_derived(self) -> bool {
+        matches!(self, Self::Inferred | Self::Classification)
     }
 }
 
@@ -149,6 +206,30 @@ mod tests {
             GraphKind::Classification.iri_str(),
             "urn:onto:data:classification"
         );
+        // Phase 1 additions keep their original IRIs.
+        assert_eq!(GraphKind::ALL.len(), 13);
+    }
+
+    #[test]
+    fn graphrag_additions_resolve_and_classify() {
+        for (kind, iri, system) in [
+            (GraphKind::Context, "urn:onto:system:context", true),
+            (GraphKind::Staging, "urn:onto:data:staging", false),
+            (GraphKind::Index, "urn:onto:system:index", true),
+            (GraphKind::Evidence, "urn:onto:data:evidence", false),
+            (GraphKind::Runs, "urn:onto:system:runs", true),
+            (GraphKind::Eval, "urn:onto:system:eval", true),
+        ] {
+            assert_eq!(kind.iri_str(), iri);
+            assert_eq!(GraphKind::from_iri_str(iri), Some(kind));
+            assert_eq!(kind.is_system(), system);
+            assert_eq!(kind.is_data(), !system);
+        }
+        assert!(GraphKind::Staging.is_quarantine());
+        assert!(!GraphKind::Asserted.is_quarantine());
+        assert!(GraphKind::Inferred.is_derived());
+        assert!(GraphKind::Classification.is_derived());
+        assert!(!GraphKind::Asserted.is_derived());
     }
 
     #[test]

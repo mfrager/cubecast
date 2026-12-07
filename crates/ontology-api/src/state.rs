@@ -8,10 +8,17 @@ use chrono::{DateTime, Utc};
 use ontology_application::ApplicationService;
 
 /// Process-wide request counters reported by the metrics endpoint.
+///
+/// Phase 12 (design §37) adds GraphRAG counters — query and pipeline run
+/// completions plus abstentions — alongside the existing request/error
+/// counts, without changing the endpoint shape for existing consumers.
 #[derive(Debug, Default)]
 pub struct Metrics {
     requests: AtomicU64,
     errors: AtomicU64,
+    query_runs: AtomicU64,
+    query_abstentions: AtomicU64,
+    pipeline_runs: AtomicU64,
 }
 
 impl Metrics {
@@ -23,12 +30,35 @@ impl Metrics {
         }
     }
 
+    /// Records one completed query run and whether it abstained.
+    pub fn record_query_run(&self, abstained: bool) {
+        self.query_runs.fetch_add(1, Ordering::Relaxed);
+        if abstained {
+            self.query_abstentions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records one completed pipeline run or submit.
+    pub fn record_pipeline_run(&self) {
+        self.pipeline_runs.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Returns `(requests, errors)`.
     #[must_use]
     pub fn snapshot(&self) -> (u64, u64) {
         (
             self.requests.load(Ordering::Relaxed),
             self.errors.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Returns `(query_runs, query_abstentions, pipeline_runs)`.
+    #[must_use]
+    pub fn snapshot_graphrag(&self) -> (u64, u64, u64) {
+        (
+            self.query_runs.load(Ordering::Relaxed),
+            self.query_abstentions.load(Ordering::Relaxed),
+            self.pipeline_runs.load(Ordering::Relaxed),
         )
     }
 }
@@ -140,6 +170,15 @@ mod tests {
         metrics.record(true);
         metrics.record(false);
         assert_eq!(metrics.snapshot(), (3, 1));
+    }
+
+    #[test]
+    fn metrics_count_graphrag_runs_and_abstentions() {
+        let metrics = Metrics::default();
+        metrics.record_query_run(false);
+        metrics.record_query_run(true);
+        metrics.record_pipeline_run();
+        assert_eq!(metrics.snapshot_graphrag(), (2, 1, 1));
     }
 
     #[test]

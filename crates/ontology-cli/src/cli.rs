@@ -5,10 +5,13 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use ontology_core::command::{
-    Command, DocumentCommand, ExternalCommand, JobCommand, OntologyCommand, ProjectCommand,
-    RdfCommand, RegistryCommand, SemanticCommand, TaxonomyCommand,
+    Command, DocumentCommand, ExternalCommand, JobCommand, OntologyCommand, PipelineCommand,
+    ProjectCommand, QueryCommand, QueryOptions, RdfCommand, RegistryCommand, SemanticCommand,
+    TaxonomyCommand,
 };
+use ontology_core::decision::ResourceBudget;
 use ontology_core::document::{ExtractionMode, ExtractionRequest, TextFormat};
+use ontology_core::evidence::{QueryConstraints, QueryRequest};
 use ontology_core::external::{ClassMapping, ImportRequest, MappingQuery, PropertyMapping};
 use ontology_core::id::Id;
 use ontology_core::job::JobRequest;
@@ -18,8 +21,10 @@ use ontology_core::model::{
 use ontology_core::owl::{
     ClassQuery, GraphScope, Ontology, OwlClass, OwlProperty, PropertyKind, PropertyQuery,
 };
+use ontology_core::pipeline::PipelineDefinition;
 use ontology_core::project::{TaskEvent, WorkKind};
 use ontology_core::registry::IngestRequest;
+use ontology_core::retrieval::RenderFormat;
 use ontology_core::semantic::{
     ApplyPolicy, ClassificationOptions, ClassificationStrategy, InferenceOptions,
 };
@@ -166,6 +171,18 @@ pub enum CommandArgs {
         /// Operation.
         #[command(subcommand)]
         command: JobArgs,
+    },
+    /// Query operations: plan, run, and inspect query runs.
+    Query {
+        /// Operation.
+        #[command(subcommand)]
+        command: QueryCliArgs,
+    },
+    /// Pipeline operations: run, submit, and inspect pipeline runs.
+    Pipeline {
+        /// Operation.
+        #[command(subcommand)]
+        command: PipelineCliArgs,
     },
     /// Interactive persistent session.
     Shell,
@@ -1109,6 +1126,13 @@ pub enum JobArgs {
 pub enum Action {
     /// Execute one application command.
     Command(Invocation),
+    /// Stream one query run as server-sent events, printing deltas.
+    QueryStream {
+        /// Question to answer.
+        request: QueryRequest,
+        /// Per-run options.
+        options: QueryOptions,
+    },
     /// Poll a job.
     Watch {
         /// Job IRI.
@@ -1530,6 +1554,8 @@ pub fn action(args: CommandArgs) -> CliResult<Action> {
         CommandArgs::Document { command } => Invocation::new(document_command(command)?),
         CommandArgs::Registry { command } => return registry_action(command),
         CommandArgs::Project { command } => Invocation::new(project_command(command)?),
+        CommandArgs::Query { command } => return query_action(command),
+        CommandArgs::Pipeline { command } => Invocation::new(pipeline_command(command)?),
         CommandArgs::Import(args) => Invocation::new(import_command(args)?),
         CommandArgs::Export(args) => {
             let output = args.output.clone();
@@ -2393,6 +2419,264 @@ fn job_action(command: JobArgs) -> CliResult<Action> {
         }
     };
     Ok(Action::Command(invocation))
+}
+
+/// Query operations: plan, run, and run records.
+#[derive(Debug, Subcommand)]
+pub enum QueryCliArgs {
+    /// Plan the retrieval stage DAG without executing it.
+    Plan {
+        /// Natural-language question.
+        question: String,
+        /// Stable query id; defaults to a generated CLI id.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Plan, execute, verify, and print one answer.
+    Run {
+        /// Natural-language question.
+        question: String,
+        /// Stable query id; defaults to a generated CLI id.
+        #[arg(long)]
+        id: Option<String>,
+        /// Restrict to these graph IRIs (repeatable).
+        #[arg(long)]
+        graph: Vec<String>,
+        /// Maximum evidence items wanted.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Model identifier override (no credentials cross the transport).
+        #[arg(long)]
+        model: Option<String>,
+        /// Sampling temperature override.
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Rendered context shape.
+        #[arg(long, value_parser = ["rdf", "labeled-edge", "json", "table", "tree", "community", "chunk", "logical"])]
+        format: Option<String>,
+        /// Per-operator evidence cap.
+        #[arg(long)]
+        max_evidence: Option<usize>,
+        /// Stream generation deltas as server-sent events while running.
+        #[arg(long)]
+        stream: bool,
+    },
+    /// Inspect one query run record.
+    Get {
+        /// Run identifier.
+        run_id: String,
+    },
+    /// List query run records.
+    List {
+        /// Page size.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Rows to skip.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Request cancellation of a pending or running query run.
+    Cancel {
+        /// Run identifier.
+        run_id: String,
+    },
+    /// Resume a cancelled or failed query run.
+    Resume {
+        /// Run identifier.
+        run_id: String,
+    },
+}
+
+/// Pipeline operations: run, submit, and run records.
+#[derive(Debug, Subcommand)]
+pub enum PipelineCliArgs {
+    /// Execute a definition to completion, returning the run record.
+    Run {
+        /// Payload with `definition` and `query`.
+        #[command(flatten)]
+        payload: PayloadArgs,
+    },
+    /// Store a definition as a pending run without starting it.
+    Submit {
+        /// Payload with `definition` and `query`.
+        #[command(flatten)]
+        payload: PayloadArgs,
+    },
+    /// Inspect one pipeline run record.
+    Get {
+        /// Run identifier.
+        run_id: String,
+    },
+    /// List pipeline run records.
+    List {
+        /// Page size.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Rows to skip.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Request cancellation of a pending or running pipeline run.
+    Cancel {
+        /// Run identifier.
+        run_id: String,
+    },
+    /// Resume a pending, cancelled, or failed run.
+    Resume {
+        /// Run identifier.
+        run_id: String,
+    },
+}
+
+/// Payload carrying a pipeline definition plus its seeding question.
+#[derive(Debug, serde::Deserialize)]
+struct PipelineRunPayload {
+    definition: PipelineDefinition,
+    query: QueryRequest,
+}
+
+fn cli_query_id(id: Option<String>, question: &str) -> String {
+    id.unwrap_or_else(|| {
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        format!("cli-query-{millis}-{}", question.len())
+    })
+}
+
+fn query_options(
+    model: Option<String>,
+    temperature: Option<f32>,
+    format: Option<String>,
+    max_evidence: Option<usize>,
+) -> CliResult<QueryOptions> {
+    if let Some(temperature) = temperature {
+        if !(temperature.is_finite() && temperature >= 0.0) {
+            return Err("temperature must be a finite value >= 0.0".into());
+        }
+    }
+    if let Some(model) = model.as_deref() {
+        if model.trim().is_empty() {
+            return Err("model must be non-empty when set".into());
+        }
+    }
+    let format = format
+        .map(|name| match name.as_str() {
+            "rdf" => Ok(RenderFormat::Rdf),
+            "labeled-edge" => Ok(RenderFormat::LabeledEdge),
+            "json" => Ok(RenderFormat::Json),
+            "table" => Ok(RenderFormat::Table),
+            "tree" => Ok(RenderFormat::Tree),
+            "community" => Ok(RenderFormat::Community),
+            "chunk" => Ok(RenderFormat::Chunk),
+            "logical" => Ok(RenderFormat::Logical),
+            other => Err(format!("unknown render format `{other}`")),
+        })
+        .transpose()?;
+    let budget = max_evidence.map(|max_evidence| ResourceBudget {
+        max_evidence,
+        ..ResourceBudget::default()
+    });
+    Ok(QueryOptions {
+        features: None,
+        budget,
+        format,
+        policy: None,
+        model,
+        temperature,
+    })
+}
+
+fn query_action(command: QueryCliArgs) -> CliResult<Action> {
+    match command {
+        QueryCliArgs::Plan { question, id } => {
+            let request = QueryRequest::new(cli_query_id(id, &question), question);
+            Ok(Action::Command(Invocation::new(Command::Query(
+                QueryCommand::Plan {
+                    request,
+                    features: None,
+                },
+            ))))
+        }
+        QueryCliArgs::Run {
+            question,
+            id,
+            graph,
+            limit,
+            model,
+            temperature,
+            format,
+            max_evidence,
+            stream,
+        } => {
+            let mut request = QueryRequest::new(cli_query_id(id, &question), question);
+            request.constraints = QueryConstraints {
+                limit,
+                graphs: graph,
+            };
+            let options = query_options(model, temperature, format, max_evidence)?;
+            if stream {
+                return Ok(Action::QueryStream { request, options });
+            }
+            Ok(Action::Command(Invocation::new(Command::Query(
+                QueryCommand::Run { request, options },
+            ))))
+        }
+        QueryCliArgs::Get { run_id } => Ok(Action::Command(Invocation::new(Command::Query(
+            QueryCommand::Get {
+                run_id: parse_id(&run_id)?,
+            },
+        )))),
+        QueryCliArgs::List { limit, offset } => Ok(Action::Command(Invocation::new(
+            Command::Query(QueryCommand::List {
+                limit: Some(limit),
+                offset: Some(offset),
+            }),
+        ))),
+        QueryCliArgs::Cancel { run_id } => Ok(Action::Command(Invocation::new(Command::Query(
+            QueryCommand::Cancel {
+                run_id: parse_id(&run_id)?,
+            },
+        )))),
+        QueryCliArgs::Resume { run_id } => Ok(Action::Command(Invocation::new(Command::Query(
+            QueryCommand::Resume {
+                run_id: parse_id(&run_id)?,
+            },
+        )))),
+    }
+}
+
+fn pipeline_command(command: PipelineCliArgs) -> CliResult<Command> {
+    match command {
+        PipelineCliArgs::Run { payload } => {
+            let run: PipelineRunPayload = payload.parse()?;
+            Ok(Command::Pipeline(PipelineCommand::Run {
+                definition: run.definition,
+                query: run.query,
+            }))
+        }
+        PipelineCliArgs::Submit { payload } => {
+            let run: PipelineRunPayload = payload.parse()?;
+            Ok(Command::Pipeline(PipelineCommand::Submit {
+                definition: run.definition,
+                query: run.query,
+            }))
+        }
+        PipelineCliArgs::Get { run_id } => Ok(Command::Pipeline(PipelineCommand::Get {
+            run_id: parse_id(&run_id)?,
+        })),
+        PipelineCliArgs::List { limit, offset } => Ok(Command::Pipeline(PipelineCommand::List {
+            limit: Some(limit),
+            offset: Some(offset),
+        })),
+        PipelineCliArgs::Cancel { run_id } => Ok(Command::Pipeline(PipelineCommand::Cancel {
+            run_id: parse_id(&run_id)?,
+        })),
+        PipelineCliArgs::Resume { run_id } => Ok(Command::Pipeline(PipelineCommand::Resume {
+            run_id: parse_id(&run_id)?,
+        })),
+    }
 }
 
 fn parse_policy(value: &str, threshold: f64) -> CliResult<ApplyPolicy> {

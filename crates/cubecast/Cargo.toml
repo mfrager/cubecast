@@ -26,6 +26,42 @@ inference = ["dep:ontology-inference"]
 import = ["dep:ontology-import"]
 registry = ["dep:ontology-registry", "storage"]
 project = ["dep:ontology-project"]
+# Phase 1: contextual execution has no extra dependency; the types live in
+# `ontology-core` and are always available. The empty feature exists so lean
+# builds can name `features = ["context"]` explicitly.
+context = []
+# Phase 3: source/ingestion/item and document/segment types (in ontology-core).
+source = []
+docs = []
+# Phase 4: extraction/vocabulary/taxonomy-build types (in ontology-core).
+extraction = []
+vocabulary = []
+taxonomy = []
+# Phase 5: ontology proposals, alignment mappings, validation (in ontology-core).
+ontology = []
+# Phase 6: evidence model + seven traits (in ontology-core). `llm` is an
+# empty forward-compatible feature: streaming generation lands in Phase 8
+# and every Phase 6 trait runs deterministically with the LLM disabled.
+evidence = []
+retrieval = []
+# Phase 7: index projections and the operator catalogue (in ontology-core).
+index = []
+operators = []
+# Phase 8: LLM connection + streaming generator over the vendored agentstream
+# v2.0.0 surface. `llm` enables the `openai-backend` used for `[llm]`
+# Internal construction; without it everything runs disabled (no env, no net).
+llm = ["ontology-core/llm", "ontology-application/llm"]
+# Phase 9: decision layer (rule-based + linear routers, validity gate) and
+# deterministic-first reasoners (in ontology-core).
+decision = []
+reasoning = []
+# Phase 10: query plans/verification/abstention, typed pipelines, and run
+# records (in ontology-core; executed by ontology-application).
+query = []
+pipeline = []
+run = []
+# Phase 11: abstract systems and provider bindings (in ontology-core).
+system = []
 document = ["dep:ontology-document"]
 mineru = ["dep:ontology-mineru", "document"]
 
@@ -73,6 +109,7 @@ ontology-mineru = { workspace = true, optional = true }
 ontology-application = { workspace = true, optional = true }
 ontology-api = { workspace = true, optional = true }
 ontology-mcp = { workspace = true, optional = true }
+agentstream.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

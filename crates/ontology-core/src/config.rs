@@ -215,6 +215,27 @@ impl Default for RegistryConfig {
     }
 }
 
+/// Knowledge maintenance settings (Phase 5: design §15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeConfig {
+    /// Commits require a validated proposal (or accepted mapping).
+    /// Disable only for bootstrapping; production stays enabled.
+    #[serde(default = "default_require_validation")]
+    pub require_validation_before_commit: bool,
+}
+
+fn default_require_validation() -> bool {
+    true
+}
+
+impl Default for KnowledgeConfig {
+    fn default() -> Self {
+        Self {
+            require_validation_before_commit: true,
+        }
+    }
+}
+
 /// Project-management settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectConfig {
@@ -375,8 +396,88 @@ impl Default for LimitsConfig {
     }
 }
 
+/// Optional internal agentstream connection (Phase 8: design §§18.9, 33).
+///
+/// Disabled by default: `enabled = false` (or an absent section) means
+/// `LlmConnection { backend: None, origin: Disabled }` — no env is read, no
+/// network runs, and LLM adapters fall back. `enabled = true` builds
+/// `BackendFactory::openai_from_env` / `openai_config` from these fields with
+/// origin `Internal`. Secrets stay out of the file: `api_key_env` names the
+/// environment variable holding the key (default `OPENAI_API_KEY`); an absent
+/// key means construction fails instead of reading anything else.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmConfig {
+    /// Turns the Internal backend construction on.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Model identifier sent as `BackendRequest.model`.
+    #[serde(default = "default_llm_model")]
+    pub model: String,
+    /// Default token budget.
+    #[serde(default = "default_llm_max_tokens")]
+    pub max_tokens: u32,
+    /// Default sampling temperature.
+    #[serde(default = "default_llm_temperature")]
+    pub temperature: f32,
+    /// Backend timeout in seconds.
+    #[serde(default = "default_llm_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Provider base URL; unset means the provider default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Env var holding the API key; unset defaults to `OPENAI_API_KEY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+}
+
+fn default_llm_model() -> String {
+    "gpt-4o-mini".to_owned()
+}
+
+fn default_llm_max_tokens() -> u32 {
+    1024
+}
+
+fn default_llm_temperature() -> f32 {
+    0.7
+}
+
+fn default_llm_timeout_secs() -> u64 {
+    120
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: default_llm_model(),
+            max_tokens: default_llm_max_tokens(),
+            temperature: default_llm_temperature(),
+            timeout_secs: default_llm_timeout_secs(),
+            base_url: None,
+            api_key_env: None,
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Returns the secret handle for the configured API key variable.
+    ///
+    /// The handle names the variable only; the value is resolved at backend
+    /// construction time and never stored. Defaults to `OPENAI_API_KEY`
+    /// when `api_key_env` is unset.
+    #[must_use]
+    pub fn secret_ref(&self) -> crate::secret::SecretRef {
+        crate::secret::SecretRef::new(
+            self.api_key_env
+                .clone()
+                .unwrap_or_else(|| "OPENAI_API_KEY".to_owned()),
+        )
+    }
+}
+
 /// Complete application configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// Storage settings.
     #[serde(default)]
@@ -402,6 +503,196 @@ pub struct Config {
     /// Document extraction settings.
     #[serde(default)]
     pub extraction: ExtractionConfig,
+    /// Knowledge maintenance settings.
+    #[serde(default)]
+    pub knowledge: KnowledgeConfig,
+    /// Optional agentstream connection settings.
+    #[serde(default)]
+    pub llm: LlmConfig,
+    /// Decision layer settings.
+    #[serde(default)]
+    pub decision: DecisionConfig,
+    /// Query run settings (Phase 10: design §§21-22).
+    #[serde(default)]
+    pub query: QueryConfig,
+    /// Contextual resolution settings (Phase 11: design §§3-4).
+    #[serde(default)]
+    pub context: ContextConfig,
+    /// Index projection settings (Phase 11: design §16).
+    #[serde(default)]
+    pub index: IndexConfig,
+    /// Retrieval operator settings (Phase 11: design §19).
+    #[serde(default)]
+    pub retrieval: RetrievalConfig,
+    /// Abstract system settings (Phase 11: design §27).
+    #[serde(default)]
+    pub system: SystemConfig,
+}
+
+/// Query run settings (Phase 10: design §§21-22).
+///
+/// Budgets bound work; they never relax verification. Answers always carry
+/// citations when evidence supports them, and the pipeline abstains instead
+/// of guessing when it cannot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryConfig {
+    /// Refuse answers without citations.
+    #[serde(default = "default_query_require_citations")]
+    pub require_citations: bool,
+    /// Refuse with a reason instead of guessing.
+    #[serde(default = "default_query_allow_abstention")]
+    pub allow_abstention: bool,
+    /// Maximum evidence items assembled per run.
+    #[serde(default = "default_query_max_evidence")]
+    pub max_evidence: usize,
+    /// Maximum tokens rendered or generated per run.
+    #[serde(default = "default_query_max_tokens")]
+    pub max_tokens: u32,
+    /// Maximum retrieval stages per plan.
+    #[serde(default = "default_query_max_stages")]
+    pub max_stages: usize,
+}
+
+fn default_query_require_citations() -> bool {
+    true
+}
+
+fn default_query_allow_abstention() -> bool {
+    true
+}
+
+fn default_query_max_evidence() -> usize {
+    200
+}
+
+fn default_query_max_tokens() -> u32 {
+    8_000
+}
+
+fn default_query_max_stages() -> usize {
+    8
+}
+
+impl Default for QueryConfig {
+    fn default() -> Self {
+        Self {
+            require_citations: default_query_require_citations(),
+            allow_abstention: default_query_allow_abstention(),
+            max_evidence: default_query_max_evidence(),
+            max_tokens: default_query_max_tokens(),
+            max_stages: default_query_max_stages(),
+        }
+    }
+}
+
+/// Contextual resolution settings (Phase 11: design §§3-4).
+///
+/// `defaults` supplies service-level scope dimensions, applied at the
+/// lowest precedence in `ContextCommand::Resolve` (under per-request defaults); keys are dimension names such as `dataset` or `workspace`.
+/// (under the environment, the stack, and action ops).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextConfig {
+    /// Lowest-precedence resolution defaults by dimension key.
+    #[serde(default)]
+    pub defaults: BTreeMap<String, String>,
+}
+
+/// Index projection settings (Phase 11: design §16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexConfig {
+    /// Tree projection fanout used when rebuilding the tree index.
+    #[serde(default = "default_tree_fanout")]
+    pub tree_fanout: usize,
+}
+
+fn default_tree_fanout() -> usize {
+    4
+}
+
+impl Default for IndexConfig {
+    fn default() -> Self {
+        Self {
+            tree_fanout: default_tree_fanout(),
+        }
+    }
+}
+
+/// Retrieval operator settings (Phase 11: design §19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetrievalConfig {
+    /// Operator used when a retrieve request names none (empty operator).
+    #[serde(default = "default_retrieval_operator")]
+    pub default_operator: String,
+    /// Evidence cap for one operator call when the request sets no limit.
+    #[serde(default = "default_retrieval_max_evidence")]
+    pub max_evidence: usize,
+    /// Lexical seeds drawn before graph operators run.
+    #[serde(default = "default_retrieval_seed_limit")]
+    pub seed_limit: usize,
+}
+
+fn default_retrieval_operator() -> String {
+    "hybrid".to_owned()
+}
+
+fn default_retrieval_max_evidence() -> usize {
+    10
+}
+
+fn default_retrieval_seed_limit() -> usize {
+    3
+}
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        Self {
+            default_operator: default_retrieval_operator(),
+            max_evidence: default_retrieval_max_evidence(),
+            seed_limit: default_retrieval_seed_limit(),
+        }
+    }
+}
+
+/// Abstract system settings (Phase 11: design §27).
+///
+/// Names the active system default applied at startup; the system must be
+/// registered (e.g. from Markdown via `System::parse_markdown`) before the
+/// default resolves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemConfig {
+    /// Active system default applied at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_system: Option<String>,
+}
+
+/// Decision layer settings (Phase 9: design §20).
+///
+/// The rule-based router runs first; the linear router is the
+/// trees/logistic-regression adapter shape with hand-set default weights
+/// (learning weights from external data is deferred). `allow_llm_router`
+/// stays off: LLM-assisted reasoning is a disabled-gated adapter, never a
+/// default path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionConfig {
+    /// Router name: `"rule-based"` or `"linear"`.
+    #[serde(default = "default_decision_router")]
+    pub router: String,
+    /// Whether LLM-assisted routing/reasoning may be selected.
+    #[serde(default)]
+    pub allow_llm_router: bool,
+}
+
+fn default_decision_router() -> String {
+    "rule-based".to_owned()
+}
+
+impl Default for DecisionConfig {
+    fn default() -> Self {
+        Self {
+            router: default_decision_router(),
+            allow_llm_router: false,
+        }
+    }
 }
 
 impl Config {
@@ -473,6 +764,13 @@ impl Config {
         self.registry_config()?;
         self.project_config()?;
         self.extraction_config()?;
+        self.llm_config()?;
+        self.decision_config()?;
+        self.query_config()?;
+        self.context_config()?;
+        self.index_config()?;
+        self.retrieval_config()?;
+        self.system_config()?;
         Ok(())
     }
 
@@ -641,6 +939,163 @@ impl Config {
                     "graphs.root {} must not contain `..` components",
                     self.graphs.root.display()
                 ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates the `[llm]` section.
+    ///
+    /// Disabled (the default) needs nothing. Enabled requires a model name
+    /// and nonzero budgets; credential presence is checked at construction
+    /// time (no env is read here, so validation stays side-effect free).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] when an enabled section has empty or zero
+    /// fields.
+    pub fn llm_config(&self) -> Result<()> {
+        let llm = &self.llm;
+        if !llm.enabled {
+            return Ok(());
+        }
+        if llm.model.trim().is_empty() {
+            return Err(Error::Config {
+                detail: "llm.enabled = true requires llm.model".to_owned(),
+            });
+        }
+        if llm.max_tokens == 0 {
+            return Err(Error::Config {
+                detail: "llm.max_tokens must be greater than zero".to_owned(),
+            });
+        }
+        if llm.timeout_secs == 0 {
+            return Err(Error::Config {
+                detail: "llm.timeout_secs must be greater than zero".to_owned(),
+            });
+        }
+        if !(llm.temperature.is_finite() && llm.temperature >= 0.0) {
+            return Err(Error::Config {
+                detail: "llm.temperature must be a finite value >= 0.0".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates the `[decision]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for an unknown router name.
+    pub fn decision_config(&self) -> Result<()> {
+        match self.decision.router.as_str() {
+            "rule-based" | "linear" => Ok(()),
+            other => Err(Error::Config {
+                detail: format!(
+                    "decision.router must be \"rule-based\" or \"linear\", got {other:?}"
+                ),
+            }),
+        }
+    }
+
+    /// Validates the `[query]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] when a query budget is zero.
+    pub fn query_config(&self) -> Result<()> {
+        let query = &self.query;
+        for (name, value) in [
+            ("max_evidence", query.max_evidence),
+            ("max_stages", query.max_stages),
+        ] {
+            if value == 0 {
+                return Err(Error::Config {
+                    detail: format!("query.{name} must be greater than zero"),
+                });
+            }
+        }
+        if query.max_tokens == 0 {
+            return Err(Error::Config {
+                detail: "query.max_tokens must be greater than zero".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates the `[context]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for empty dimension keys or values.
+    pub fn context_config(&self) -> Result<()> {
+        for (key, value) in &self.context.defaults {
+            if key.trim().is_empty() || value.trim().is_empty() {
+                return Err(Error::Config {
+                    detail: "context.defaults keys and values must be non-empty".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the `[index]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for a degenerate tree fanout.
+    pub fn index_config(&self) -> Result<()> {
+        if self.index.tree_fanout < 2 {
+            return Err(Error::Config {
+                detail: "index.tree_fanout must be at least 2".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates the `[retrieval]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for an unknown default operator or a zero
+    /// evidence or seed limit.
+    pub fn retrieval_config(&self) -> Result<()> {
+        if crate::operators::OperatorKind::parse(&self.retrieval.default_operator).is_none() {
+            return Err(Error::Config {
+                detail: format!(
+                    "retrieval.default_operator must name a known operator, got {:?}",
+                    self.retrieval.default_operator
+                ),
+            });
+        }
+        for (name, value) in [
+            ("max_evidence", self.retrieval.max_evidence),
+            ("seed_limit", self.retrieval.seed_limit),
+        ] {
+            if value == 0 {
+                return Err(Error::Config {
+                    detail: format!("retrieval.{name} must be greater than zero"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the `[system]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for an empty default system name. Whether
+    /// the named system is registered is checked at startup, not here.
+    pub fn system_config(&self) -> Result<()> {
+        if self
+            .system
+            .default_system
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(Error::Config {
+                detail: "system.default_system must be non-empty when set".to_owned(),
             });
         }
         Ok(())

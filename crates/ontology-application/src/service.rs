@@ -4,21 +4,30 @@ use std::sync::{Arc, RwLock};
 
 use ontology_classify::ClassificationService;
 use ontology_core::command::{
-    CollectionResult, Command, CommandResult, DocumentCommand, ExternalCommand, JobCommand,
-    OntologyCommand, OperationReport, ProjectCommand, RdfCommand, RegistryCommand, ResourceResult,
-    SemanticCommand, TaxonomyCommand,
+    CollectionResult, Command, CommandResult, ContextCommand, DocumentCommand, ExternalCommand,
+    IndexCommand, JobCommand, KnowledgeCommand, OntologyCommand, OperationReport, PipelineCommand,
+    ProjectCommand, QueryCommand, RdfCommand, RegistryCommand, ResourceResult, RetrievalCommand,
+    SemanticCommand, SourceCommand, TaxonomyCommand,
 };
-use ontology_core::config::{Config, ProjectConfig, RegistryConfig};
+use ontology_core::config::{
+    Config, ContextConfig, IndexConfig, KnowledgeConfig, LlmConfig, ProjectConfig, QueryConfig,
+    RegistryConfig, RetrievalConfig, SystemConfig,
+};
+use ontology_core::decision::ResourceBudget;
 use ontology_core::error::{Error, Result};
 use ontology_core::external::ExternalOntologyRegistry;
 use ontology_core::id::Id;
+use ontology_core::llm::{LLMBackend, LlmConnection};
 use ontology_core::model::{GraphName, QuadPattern};
 use ontology_core::namespace::NamespaceRegistry;
 use ontology_core::owl::OntologyManager;
+use ontology_core::query::AnswerPolicy;
 use ontology_core::rdf::{OntologyService, RdfStore};
 use ontology_core::registry_graph::{is_protected_registry_graph, REGISTRY_NAMESPACE};
+use ontology_core::run::RunStore;
 use ontology_core::semantic::{EmbeddingProvider, InferenceEngine, VectorIndex};
 use ontology_core::skos::TaxonomyManager;
+use ontology_core::system::{System, SystemBinding, SystemRegistry};
 use ontology_document::DocumentService;
 use ontology_embedding::{EmbeddingService, HashingEmbeddingProvider, InMemoryVectorIndex};
 use ontology_import::ExternalOntologyManager;
@@ -30,11 +39,26 @@ use ontology_registry::RegistryService;
 use ontology_skos::SkosManager;
 use serde::Serialize;
 
+use crate::context_service::ContextService;
+use crate::decision_service::DecisionService;
+use crate::extraction_service::ExtractionService;
+use crate::index_service::IndexService;
 use crate::instance::InstanceService;
 use crate::jobs::{JobContext, JobManager};
+use crate::knowledge_service::KnowledgeService;
+use crate::pipeline_service::PipelineService;
+use crate::query_service::QueryService;
+use crate::reasoning_service::ReasoningService;
+use crate::retrieval_service::RetrievalService;
+use crate::source_service::SourceService;
+use crate::taxonomy_build_service::TaxonomyBuildService;
+use crate::vocabulary_service::VocabularyService;
 
 /// Default number of background jobs that may run at once.
 const JOB_CONCURRENCY: usize = 4;
+
+/// Default cap on query plan stages; `[query].max_stages` overrides it.
+const DEFAULT_QUERY_MAX_STAGES: usize = 8;
 
 /// Orchestrates commands against the RDF store.
 ///
@@ -57,6 +81,30 @@ pub struct ApplicationService {
     documents: Arc<RwLock<Option<Arc<DocumentService>>>>,
     registry: Option<Arc<RegistryService>>,
     project: Option<Arc<ProjectService>>,
+    context: ContextService,
+    // Shared so blocking filesystem sync can move onto pool threads.
+    sources: std::sync::Arc<SourceService>,
+    extractions: ExtractionService,
+    vocabulary: VocabularyService,
+    taxonomy_build: TaxonomyBuildService,
+    knowledge: KnowledgeService,
+    index: Arc<IndexService>,
+    retrieval: RetrievalService,
+    llm: LlmConnection,
+    decisions: DecisionService,
+    reasoning: ReasoningService,
+    runs: RunStore,
+    systems: SystemRegistry,
+    query_policy: AnswerPolicy,
+    query_budget: ResourceBudget,
+    query_max_stages: usize,
+    /// Cap applied to run-list pages (`limits.max_page_size`; design §38).
+    page_limit: usize,
+    /// Permits bounding blocking worker threads (design §35).
+    blocking: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Optional JSONL audit sink: every command is appended with its outcome
+    /// (design §§36-37). Failures to write are logged, never fatal.
+    audit_log: Option<std::path::PathBuf>,
 }
 
 impl ApplicationService {
@@ -78,7 +126,7 @@ impl ApplicationService {
         ));
         let classify = Arc::new(
             ClassificationService::new(Arc::clone(&store), Arc::clone(&taxonomy))
-                .with_embedding_provider(provider),
+                .with_embedding_provider(Arc::clone(&provider)),
         );
         let inference = Arc::new(
             RuleInferenceEngine::new(Arc::clone(&store), ontology, taxonomy)
@@ -96,6 +144,13 @@ impl ApplicationService {
             }),
             crate::service::JOB_CONCURRENCY,
         );
+        let knowledge = KnowledgeService::new(Arc::clone(&store), Arc::clone(&owl));
+        let index_service = Arc::new(IndexService::new(
+            Arc::clone(&store),
+            Arc::clone(&provider),
+            Arc::clone(&index),
+        ));
+        let retrieval = RetrievalService::new(Arc::clone(&store), Arc::clone(&index_service));
         Self {
             instances: InstanceService::new(Arc::clone(&store)),
             owl,
@@ -110,7 +165,110 @@ impl ApplicationService {
             documents,
             registry: None,
             project: None,
+            context: ContextService::new(),
+            sources: std::sync::Arc::new(SourceService::new()),
+            extractions: ExtractionService::new(),
+            vocabulary: VocabularyService::new(),
+            taxonomy_build: TaxonomyBuildService::new(),
+            knowledge,
+            index: index_service,
+            retrieval,
+            llm: LlmConnection::disabled(),
+            decisions: DecisionService::new(),
+            reasoning: ReasoningService::new(),
+            runs: RunStore::new(),
+            systems: SystemRegistry::new(),
+            query_policy: AnswerPolicy::default(),
+            query_budget: ResourceBudget::default(),
+            query_max_stages: DEFAULT_QUERY_MAX_STAGES,
+            page_limit: ontology_core::config::LimitsConfig::default().max_page_size,
+            blocking: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                ontology_core::config::LimitsConfig::default().max_blocking_tasks,
+            )),
+            audit_log: None,
         }
+    }
+
+    /// Returns the active LLM connection (disabled by default).
+    #[must_use]
+    pub fn llm(&self) -> &LlmConnection {
+        &self.llm
+    }
+
+    /// Returns the single LLM adapter bound to the active connection.
+    ///
+    /// The adapter is cloned per operation; a fresh `AgentStream` is opened
+    /// per LLM turn and never shared across runs or stages.
+    #[must_use]
+    pub fn llm_hook(&self) -> crate::llm_hook::AgentStreamLanguageModel {
+        crate::llm_hook::AgentStreamLanguageModel::new(self.llm.clone())
+    }
+
+    /// Injects a consumer-owned agentstream backend (origin `External`).
+    ///
+    /// Overrides any `[llm]` config. The consumer retains keys, base URLs,
+    /// timeouts, and backend lifecycle; cubecast only clones the `Arc`.
+    #[must_use]
+    pub fn with_llm_backend(
+        mut self,
+        backend: Arc<dyn LLMBackend>,
+        model: impl Into<String>,
+    ) -> Self {
+        let max_tokens = self.llm.max_tokens;
+        let temperature = self.llm.temperature;
+        self.llm = LlmConnection::external(backend, model, max_tokens, temperature);
+        self.reasoning.set_llm(self.llm.clone());
+        self
+    }
+
+    /// Overrides the default token budget and temperature for LLM calls.
+    #[must_use]
+    pub fn with_llm_defaults(mut self, max_tokens: u32, temperature: f32) -> Self {
+        self.llm = self
+            .llm
+            .clone()
+            .with_max_tokens(max_tokens)
+            .with_temperature(temperature);
+        self.reasoning.set_llm(self.llm.clone());
+        self
+    }
+
+    /// Applies the `[llm]` section (origin `Internal` when enabled).
+    ///
+    /// Disabled (the default) reads no env and touches no network.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`LlmConnection::from_llm_config`] failures.
+    pub fn with_llm_config(mut self, config: &LlmConfig) -> Result<Self> {
+        self.llm = LlmConnection::from_llm_config(config)?;
+        self.reasoning.set_llm(self.llm.clone());
+        Ok(self)
+    }
+
+    /// Returns the decision service (router + recorded outcomes).
+    #[must_use]
+    pub fn decisions(&self) -> &DecisionService {
+        &self.decisions
+    }
+
+    /// Applies the `[decision]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for an unknown router name.
+    pub fn with_decision_config(
+        mut self,
+        config: &ontology_core::config::DecisionConfig,
+    ) -> Result<Self> {
+        self.decisions = DecisionService::new().with_config(config)?;
+        Ok(self)
+    }
+
+    /// Returns the profile-gated reasoning service.
+    #[must_use]
+    pub fn reasoning(&self) -> &ReasoningService {
+        &self.reasoning
     }
 
     /// Attaches the semantic registry using the configured artifact directory.
@@ -263,10 +421,297 @@ impl ApplicationService {
         &self.jobs
     }
 
+    /// Returns the source registry and sync service.
+    #[must_use]
+    pub fn sources(&self) -> &SourceService {
+        self.sources.as_ref()
+    }
+
+    fn handle_source(&self, command: SourceCommand) -> Result<CommandResult> {
+        self.sources.execute(command)
+    }
+
+    /// Runs blocking filesystem sync on a pool-gated thread (Phase 12: §35).
+    ///
+    /// Directory walks and file reads never block async workers; at most
+    /// `limits.max_blocking_tasks` syncs run at once.
+    async fn handle_source_sync(&self, command: SourceCommand) -> Result<CommandResult> {
+        let sources = std::sync::Arc::clone(&self.sources);
+        self.spawn_blocking(move || sources.execute(command)).await
+    }
+
+    /// Returns the rule-based extraction service.
+    #[must_use]
+    pub fn extractions(&self) -> &ExtractionService {
+        &self.extractions
+    }
+
+    /// Returns the vocabulary discovery service.
+    #[must_use]
+    pub fn vocabulary(&self) -> &VocabularyService {
+        &self.vocabulary
+    }
+
+    /// Returns the taxonomy inference service.
+    #[must_use]
+    pub fn taxonomy_build(&self) -> &TaxonomyBuildService {
+        &self.taxonomy_build
+    }
+
+    /// Applies knowledge maintenance settings.
+    #[must_use]
+    pub fn with_knowledge_config(mut self, config: &KnowledgeConfig) -> Self {
+        self.knowledge
+            .set_require_validation(config.require_validation_before_commit);
+        self
+    }
+
+    /// Returns the knowledge maintenance service.
+    #[must_use]
+    pub fn knowledge(&self) -> &KnowledgeService {
+        &self.knowledge
+    }
+
+    async fn handle_knowledge(&self, command: KnowledgeCommand) -> Result<CommandResult> {
+        self.knowledge.execute(command).await
+    }
+
+    /// Returns the index projection service.
+    #[must_use]
+    pub fn index(&self) -> &IndexService {
+        &self.index
+    }
+
+    async fn handle_index(&self, command: IndexCommand) -> Result<CommandResult> {
+        self.index.execute(command).await
+    }
+
+    /// Returns the retrieval service.
+    #[must_use]
+    pub fn retrieval(&self) -> &RetrievalService {
+        &self.retrieval
+    }
+
+    async fn handle_retrieval(&self, command: RetrievalCommand) -> Result<CommandResult> {
+        self.retrieval.execute(command).await
+    }
+
+    /// Applies contextual resolution defaults (`[context]` lowest-precedence).
+    #[must_use]
+    pub fn with_context_config(mut self, config: &ContextConfig) -> Self {
+        self.context.set_system_defaults(&config.defaults);
+        self
+    }
+
+    /// Applies index projection settings.
+    #[must_use]
+    pub fn with_index_config(mut self, config: &IndexConfig) -> Self {
+        self.index.set_tree_fanout(config.tree_fanout);
+        self
+    }
+
+    /// Applies retrieval operator defaults.
+    #[must_use]
+    pub fn with_retrieval_config(mut self, config: &RetrievalConfig) -> Self {
+        self.retrieval = self.retrieval.with_retrieval_config(config);
+        self
+    }
+
+    /// Applies the active system default (`[system]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] when the named system is not registered.
+    pub fn with_system_config(mut self, config: &SystemConfig) -> Result<Self> {
+        if let Some(name) = config.default_system.as_deref() {
+            self.use_system(name)?;
+        }
+        Ok(self)
+    }
+
+    /// Applies operational limits (Phase 12: design §§35, 38).
+    ///
+    /// Sets the run-list page cap (`max_page_size`) and sizes the blocking
+    /// worker pool (`max_blocking_tasks`). Filesystem sync and other
+    /// blocking work run on pool-gated threads instead of async workers.
+    #[must_use]
+    pub fn with_limits_config(mut self, config: &ontology_core::config::LimitsConfig) -> Self {
+        self.page_limit = config.max_page_size.max(1);
+        self.blocking = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            config.max_blocking_tasks.max(1),
+        ));
+        self
+    }
+
+    /// Sets the JSONL audit sink: every command is appended with its outcome.
+    ///
+    /// Audit failures are logged but never fail the request.
+    #[must_use]
+    pub fn with_audit_log(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.audit_log = Some(path.into());
+        self
+    }
+
+    /// Runs blocking work on a pool-gated thread (Phase 12: design §35).
+    ///
+    /// At most `limits.max_blocking_tasks` blocking closures run at once;
+    /// async workers are never blocked by filesystem or maintenance IO.
+    pub async fn spawn_blocking<F, T>(&self, work: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let _permit = self
+            .blocking
+            .acquire()
+            .await
+            .map_err(|_| Error::validation("blocking pool is closed"))?;
+        tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| Error::Io {
+                detail: format!("blocking task failed: {error}"),
+            })?
+    }
+
+    /// Applies query run settings.
+    #[must_use]
+    pub fn with_query_config(mut self, config: &QueryConfig) -> Self {
+        self.query_policy = AnswerPolicy {
+            require_citations: config.require_citations,
+            allow_abstention: config.allow_abstention,
+            ..AnswerPolicy::default()
+        };
+        self.query_budget = ResourceBudget {
+            max_evidence: config.max_evidence,
+            max_tokens: config.max_tokens,
+            ..ResourceBudget::default()
+        };
+        self.query_max_stages = config.max_stages;
+        self
+    }
+
+    /// Returns the shared run registry (query and pipeline run records).
+    #[must_use]
+    pub fn runs(&self) -> &RunStore {
+        &self.runs
+    }
+
+    /// Returns the abstract systems plus their bindings and active default.
+    #[must_use]
+    pub fn systems(&self) -> &SystemRegistry {
+        &self.systems
+    }
+
+    /// Registers a Markdown-authored system after validating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::validation`] for an incomplete system and
+    /// [`Error::Conflict`] for a duplicate name.
+    pub fn register_system(&mut self, system: System) -> Result<()> {
+        self.systems.register(system)
+    }
+
+    /// Registers a provider binding after validating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::validation`] for an incomplete binding and
+    /// [`Error::Conflict`] for a duplicate system binding.
+    pub fn register_binding(&mut self, binding: SystemBinding) -> Result<()> {
+        self.systems.bind(binding)
+    }
+
+    /// Sets the active system default for resolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] for an unknown system.
+    pub fn use_system(&mut self, name: &str) -> Result<()> {
+        self.systems.use_system(name)
+    }
+
+    /// Borrows the query runner for one command.
+    fn query_service(&self) -> QueryService<'_> {
+        QueryService::new(
+            &self.retrieval,
+            &self.reasoning,
+            &self.decisions,
+            &self.store,
+            &self.llm,
+            &self.runs,
+            self.query_policy.clone(),
+            self.query_budget.clone(),
+            self.query_max_stages,
+        )
+        .with_page_limit(self.page_limit)
+    }
+
+    /// Borrows the pipeline runner for one command.
+    fn pipeline_service(&self) -> PipelineService<'_> {
+        PipelineService::new(
+            &self.retrieval,
+            &self.reasoning,
+            &self.llm,
+            &self.runs,
+            self.query_policy.clone(),
+        )
+        .with_page_limit(self.page_limit)
+    }
+
+    /// Explains a stored query run without re-running it (Phase 12: §37).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] for unknown runs and
+    /// [`Error::validation`] for non-query runs.
+    pub fn explain_query(&self, run_id: &Id) -> Result<ontology_core::query::QueryExplanation> {
+        self.query_service().explain(run_id)
+    }
+
+    async fn handle_query(&self, command: QueryCommand) -> Result<CommandResult> {
+        self.query_service().execute(command).await
+    }
+
+    /// Runs one question end to end, forwarding generation deltas to `sink`.
+    ///
+    /// Transports use this for streaming (HTTP SSE, CLI `--stream`); the
+    /// collected answer still flows through verification before commit.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`QueryCommand::Run`]: propagates step failures; abstentions
+    /// return [`AnswerPolicy`](ontology_core::query::AnswerPolicy)-shaped
+    /// refusals, not errors.
+    pub async fn query_run_streaming(
+        &self,
+        request: &ontology_core::evidence::QueryRequest,
+        options: ontology_core::command::QueryOptions,
+        sink: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<ontology_core::query::VerifiedAnswer> {
+        self.query_service()
+            .run_streaming(request, options, sink)
+            .await
+    }
+
+    async fn handle_pipeline(&self, command: PipelineCommand) -> Result<CommandResult> {
+        self.pipeline_service().execute(command).await
+    }
+
     /// Returns the underlying store.
     #[must_use]
     pub fn store(&self) -> &Arc<dyn RdfStore> {
         &self.store
+    }
+
+    /// Returns the contextual execution state.
+    #[must_use]
+    pub fn context(&self) -> &ContextService {
+        &self.context
+    }
+
+    fn handle_context(&self, command: ContextCommand) -> Result<CommandResult> {
+        Ok(CommandResult::Context(self.context.execute(command)?))
     }
 
     fn handle(&self, command: RdfCommand) -> Result<CommandResult> {
@@ -1009,7 +1454,7 @@ impl ApplicationService {
         })
     }
 
-    fn resource<T: Serialize>(id: &Id, kind: &str, value: &T) -> Result<ResourceResult> {
+    pub(crate) fn resource<T: Serialize>(id: &Id, kind: &str, value: &T) -> Result<ResourceResult> {
         Ok(ResourceResult {
             id: id.to_string(),
             kind: kind.to_owned(),
@@ -1041,7 +1486,9 @@ impl ApplicationService {
 #[async_trait::async_trait]
 impl OntologyService for ApplicationService {
     async fn execute(&self, command: Command) -> Result<CommandResult> {
-        match command {
+        // Resolve the audit address before the match moves the command.
+        let address = command_address(&command);
+        let outcome = match command {
             Command::Rdf(command) => self.handle(command),
             Command::Ontology(command) => self.handle_ontology(command).await,
             Command::Taxonomy(command) => self.handle_taxonomy(command).await,
@@ -1051,8 +1498,85 @@ impl OntologyService for ApplicationService {
             Command::Document(command) => self.handle_document(command).await,
             Command::Registry(command) => self.handle_registry(command).await,
             Command::Project(command) => self.handle_project(command).await,
+            Command::Context(command) => self.handle_context(command),
+            Command::Knowledge(command) => self.handle_knowledge(command).await,
+            Command::Index(command) => self.handle_index(command).await,
+            Command::Retrieval(command) => self.handle_retrieval(command).await,
+            Command::Query(command) => self.handle_query(command).await,
+            Command::Pipeline(command) => self.handle_pipeline(command).await,
+            Command::Source(command) => {
+                if matches!(command, SourceCommand::SourceSync { .. }) {
+                    self.handle_source_sync(command).await
+                } else {
+                    self.handle_source(command)
+                }
+            }
+        };
+        // Service-level audit (Phase 12: design §§36-37): every command is
+        // appended as one JSONL object with its outcome when a sink is set.
+        // Transports share this path, so HTTP, CLI, and MCP are covered
+        // uniformly. Failures to write are logged, never fatal.
+        if let Some(path) = &self.audit_log {
+            append_audit(path, &address, &outcome);
         }
+        outcome
     }
+}
+
+/// Best-effort JSONL audit append: logs but never fails the request.
+fn append_audit(
+    path: &std::path::Path,
+    address: &(String, String),
+    outcome: &Result<CommandResult>,
+) {
+    let (family, action) = address;
+    let (status, error) = match outcome {
+        Ok(_) => ("ok", None),
+        Err(error) => ("error", Some(error.to_string())),
+    };
+    let record = serde_json::json!({
+        "timestamp": chrono::Utc::now(),
+        "family": family,
+        "action": action,
+        "outcome": status,
+        "error": error,
+    });
+    let line = match serde_json::to_string(&record) {
+        Ok(line) => line,
+        Err(error) => {
+            tracing::warn!(%error, "could not encode service audit record");
+            return;
+        }
+    };
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(format!("{line}\n").as_bytes())
+        });
+    if let Err(error) = result {
+        tracing::warn!(%error, path = %path.display(), "could not write service audit log");
+    }
+}
+
+/// Extracts the `(family, action)` address of a command for audit records.
+/// Falls back to `"unknown"` when the shape is unexpected; never fails.
+fn command_address(command: &Command) -> (String, String) {
+    let value = serde_json::to_value(command).unwrap_or(serde_json::Value::Null);
+    let family = value
+        .get("family")
+        .and_then(|family| family.as_str())
+        .unwrap_or("unknown")
+        .to_owned();
+    let action = value
+        .get("command")
+        .and_then(|command| command.get("action"))
+        .and_then(|action| action.as_str())
+        .unwrap_or("unknown")
+        .to_owned();
+    (family, action)
 }
 
 fn guard_graph(graph: &GraphName) -> Result<()> {

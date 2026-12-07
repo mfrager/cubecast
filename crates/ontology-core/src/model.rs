@@ -515,6 +515,37 @@ impl Statement {
     }
 }
 
+/// Outcome of resolving a surface form against candidate instances (§14.3).
+///
+/// Resolution never mutates: ambiguous forms return candidates for review and
+/// unknown forms propose an identifier the caller may create explicitly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "resolution", rename_all = "camelCase")]
+pub enum Resolution {
+    /// The form co-refers with an existing instance.
+    Existing {
+        /// Instance IRI.
+        id: Id,
+        /// Confidence in `0.0..=1.0`.
+        confidence: f32,
+    },
+    /// No candidate matches; a new identifier is proposed (not created).
+    New {
+        /// Proposed instance IRI.
+        proposed_id: Id,
+    },
+    /// Several candidates match; review is required.
+    Ambiguous {
+        /// Matching candidate IRIs.
+        candidates: Vec<Id>,
+    },
+    /// Resolution needs human review.
+    NeedsReview {
+        /// Why automatic resolution stopped.
+        reason: String,
+    },
+}
+
 /// A managed instance: a resource with statements in one graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {

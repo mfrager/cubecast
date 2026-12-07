@@ -141,6 +141,15 @@ pub enum Error {
         operation: String,
     },
 
+    /// An optional capability (e.g. the LLM backend) is disabled.
+    ///
+    /// Callers fall back to deterministic behavior when they see this error.
+    #[error("unavailable: {operation}")]
+    Unavailable {
+        /// What is unavailable and why.
+        operation: String,
+    },
+
     /// Document extraction failed.
     #[error("document extraction failed at {stage}: {detail}")]
     Extraction {
@@ -222,6 +231,18 @@ pub enum Error {
         /// Observed size.
         actual: u64,
     },
+
+    /// An execution budget was exceeded (stages, evidence, tokens,
+    /// requests). Unlike [`Error::Limit`], which guards payload sizes,
+    /// this guards bounded work: callers either fail fast with this error
+    /// or abstain with partial evidence, never silently truncate.
+    #[error("budget {budget} exceeded: {detail}")]
+    BudgetExceeded {
+        /// Budget that was exceeded (e.g. `"max_stages"`, `"max_evidence"`).
+        budget: String,
+        /// What was attempted and, when known, the configured ceiling.
+        detail: String,
+    },
 }
 
 impl Error {
@@ -270,6 +291,14 @@ impl Error {
     /// Builds a [`Error::Invalid`] with a static-friendly message.
     pub fn invalid(detail: impl std::fmt::Display) -> Self {
         Self::Invalid {
+            detail: detail.to_string(),
+        }
+    }
+
+    /// Builds a [`Error::BudgetExceeded`] for an exhausted execution budget.
+    pub fn budget_exceeded(budget: impl Into<String>, detail: impl std::fmt::Display) -> Self {
+        Self::BudgetExceeded {
+            budget: budget.into(),
             detail: detail.to_string(),
         }
     }

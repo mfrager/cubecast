@@ -14,6 +14,22 @@ pub fn document() -> Value {
         ("/api/v1/openapi.json", &["get"][..]),
         ("/api/v1/config", &["get"][..]),
         ("/api/v1/commands", &["post"][..]),
+        ("/api/v1/query", &["post"][..]),
+        ("/api/v1/query/plan", &["post"][..]),
+        ("/api/v1/query/run", &["post"][..]),
+        ("/api/v1/query/stream", &["post"][..]),
+        ("/api/v1/query/runs", &["get"][..]),
+        ("/api/v1/query/runs/{id}", &["get"][..]),
+        ("/api/v1/query/runs/{id}/explain", &["get"][..]),
+        ("/api/v1/query/runs/{id}/cancel", &["post"][..]),
+        ("/api/v1/query/runs/{id}/resume", &["post"][..]),
+        ("/api/v1/pipelines", &["post"][..]),
+        ("/api/v1/pipelines/run", &["post"][..]),
+        ("/api/v1/pipelines/submit", &["post"][..]),
+        ("/api/v1/pipelines/runs", &["get"][..]),
+        ("/api/v1/pipelines/runs/{id}", &["get"][..]),
+        ("/api/v1/pipelines/runs/{id}/cancel", &["post"][..]),
+        ("/api/v1/pipelines/runs/{id}/resume", &["post"][..]),
         ("/api/v1/rdf", &["post"][..]),
         ("/api/v1/ontology", &["post"][..]),
         ("/api/v1/taxonomy", &["post"][..]),
@@ -242,15 +258,31 @@ mod tests {
             "/api/v1/projects/{project}/snapshots",
             "/api/v1/projects/{project}/overview",
             "/api/v1/projects/{project}/timeline",
+            "/api/v1/query",
+            "/api/v1/query/plan",
+            "/api/v1/query/run",
+            "/api/v1/query/stream",
+            "/api/v1/query/runs",
+            "/api/v1/query/runs/{id}",
+            "/api/v1/query/runs/{id}/explain",
+            "/api/v1/query/runs/{id}/cancel",
+            "/api/v1/query/runs/{id}/resume",
+            "/api/v1/pipelines",
+            "/api/v1/pipelines/run",
+            "/api/v1/pipelines/submit",
+            "/api/v1/pipelines/runs",
+            "/api/v1/pipelines/runs/{id}",
+            "/api/v1/pipelines/runs/{id}/cancel",
+            "/api/v1/pipelines/runs/{id}/resume",
         ];
         for path in expected {
             assert!(paths.contains_key(path), "missing OpenAPI path {path}");
         }
-        assert_eq!(paths.len(), 107, "OpenAPI path count changed");
+        assert_eq!(paths.len(), 123, "OpenAPI path count changed");
         let operations: usize = paths
             .values()
             .map(|value| value.as_object().expect("operations").len())
             .sum();
-        assert_eq!(operations, 145, "OpenAPI operation count changed");
+        assert_eq!(operations, 161, "OpenAPI operation count changed");
     }
 }

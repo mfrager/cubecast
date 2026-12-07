@@ -22,11 +22,15 @@ ontology-document.workspace = true
 ontology-application.workspace = true
 ontology-api.workspace = true
 ontology-cli.workspace = true
+ontology-mcp.workspace = true
+cubecast.workspace = true
 axum.workspace = true
 tower.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+spargebra.workspace = true
+async-trait.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

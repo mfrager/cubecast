@@ -396,6 +396,8 @@ fn error_kind(error: &Error) -> &'static str {
         Error::Registry { .. } => "registry",
         Error::Project { .. } => "project",
         Error::Limit { .. } => "limit",
+        Error::BudgetExceeded { .. } => "budget_exceeded",
+        Error::Unavailable { .. } => "unavailable",
     }
 }
 

@@ -30,7 +30,8 @@ fn status_for(error: &Error) -> StatusCode {
         | Error::Project { .. }
         | Error::Parse { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Limit { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-        Error::Python { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        Error::BudgetExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
+        Error::Python { .. } | Error::Unavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
         Error::NotFound { .. } => StatusCode::NOT_FOUND,
         Error::Conflict { .. } => StatusCode::CONFLICT,
         Error::AccessDenied { .. } | Error::GraphReadOnly { .. } => StatusCode::FORBIDDEN,
@@ -71,6 +72,8 @@ fn kind_for(error: &Error) -> &'static str {
         Error::Registry { .. } => "registry",
         Error::Project { .. } => "project",
         Error::Limit { .. } => "limit",
+        Error::BudgetExceeded { .. } => "budget_exceeded",
+        Error::Unavailable { .. } => "unavailable",
     }
 }
 
@@ -90,6 +93,21 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_exhaustion_is_a_429() {
+        assert_eq!(
+            status_for(&Error::budget_exceeded(
+                "max_stages",
+                "plan needs 9, budget allows 8"
+            )),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            kind_for(&Error::budget_exceeded("x", "y")),
+            "budget_exceeded"
+        );
+    }
 
     #[test]
     fn maps_domain_errors_to_http_statuses() {

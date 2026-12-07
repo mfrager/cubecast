@@ -11,8 +11,9 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use ontology_core::command::{
-    Command, JobCommand, OntologyCommand, ProjectCommand, RdfCommand, RegistryCommand,
-    SemanticCommand, TaxonomyCommand,
+    Command, ContextCommand, IndexCommand, JobCommand, KnowledgeCommand, OntologyCommand,
+    PipelineCommand, ProjectCommand, QueryCommand, RdfCommand, RegistryCommand, SemanticCommand,
+    SourceCommand, TaxonomyCommand,
 };
 use ontology_core::error::{Error, Result};
 use ontology_core::job::JobRequest;
@@ -309,6 +310,73 @@ pub fn writes(command: &Command) -> bool {
                 | ProjectCommand::Timeline { .. }
                 | ProjectCommand::Dependencies { .. }
         ),
+        // Source registry and sync write; registry/ingestion inspection does not.
+        Command::Source(command) => !matches!(
+            command,
+            SourceCommand::SourceGet { .. }
+                | SourceCommand::SourceList
+                | SourceCommand::IngestionGet { .. }
+                | SourceCommand::IngestionList { .. }
+                | SourceCommand::ItemGet { .. }
+                | SourceCommand::ItemList { .. }
+                | SourceCommand::DocumentGet { .. }
+                | SourceCommand::DocumentList
+                | SourceCommand::SegmentList { .. }
+        ),
+        // Contextual state: environment/stack/org-reference bookkeeping writes;
+        // inspections and scope resolution do not.
+        Command::Context(command) => !matches!(
+            command,
+            ContextCommand::EnvShow
+                | ContextCommand::EnvGet { .. }
+                | ContextCommand::StackShow
+                | ContextCommand::StackInspect { .. }
+                | ContextCommand::Resolve { .. }
+                | ContextCommand::WorkspaceGet { .. }
+                | ContextCommand::WorkspaceList
+                | ContextCommand::ApplicationGet { .. }
+                | ContextCommand::ApplicationList
+                | ContextCommand::ProjectGet { .. }
+                | ContextCommand::ProjectList
+                | ContextCommand::AssociationValidate(_)
+        ),
+        // Knowledge maintenance: proposals, mappings, resolution, and
+        // retirement write; inspection does not.
+        Command::Knowledge(command) => !matches!(
+            command,
+            KnowledgeCommand::OntologyGet { .. }
+                | KnowledgeCommand::OntologyProposalList
+                | KnowledgeCommand::MappingList
+                | KnowledgeCommand::InstanceResolve { .. }
+        ),
+        // Index projections mutate only the projection catalogue. Retrieval
+        // reads and returns evidence; nothing here writes knowledge.
+        Command::Index(command) => {
+            !matches!(command, IndexCommand::Get { .. } | IndexCommand::List)
+        }
+        Command::Retrieval(_) => false,
+        // Query runs read knowledge and cache artifacts in memory; cancel
+        // only flips run status. Neither writes knowledge.
+        Command::Query(command) => !matches!(
+            command,
+            QueryCommand::Plan { .. }
+                | QueryCommand::Run { .. }
+                | QueryCommand::Get { .. }
+                | QueryCommand::List { .. }
+                | QueryCommand::Cancel { .. }
+                | QueryCommand::Resume { .. }
+        ),
+        // Pipeline runs cache artifacts in memory; cancel/resume only flip
+        // run status. Neither writes knowledge.
+        Command::Pipeline(command) => !matches!(
+            command,
+            PipelineCommand::Run { .. }
+                | PipelineCommand::Submit { .. }
+                | PipelineCommand::Get { .. }
+                | PipelineCommand::List { .. }
+                | PipelineCommand::Cancel { .. }
+                | PipelineCommand::Resume { .. }
+        ),
     }
 }
 
@@ -336,6 +404,8 @@ pub fn destructive(command: &Command) -> bool {
                 | ontology_core::command::ExternalCommand::Import(_)
                 | ontology_core::command::ExternalCommand::Sync { .. },
         ) | Command::Semantic(SemanticCommand::DeleteEmbeddings { .. })
+            | Command::Knowledge(KnowledgeCommand::RelationshipRetire { .. })
+            | Command::Index(IndexCommand::Invalidate { .. })
     )
 }
 

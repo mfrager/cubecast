@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::ValueEnum;
-use ontology_core::command::Command;
+use ontology_core::command::{Command, QueryOptions};
+use ontology_core::evidence::QueryRequest;
 use ontology_core::id::Id;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -114,6 +115,69 @@ impl Connection {
         std::fs::write(output, &bytes)?;
         println!("wrote {}", output.display());
         Ok(())
+    }
+
+    /// Streams one query run as server-sent events, printing deltas.
+    ///
+    /// Chunk text goes to standard output as it arrives; the terminal event
+    /// renders the verified answer (or returns the run failure). Only
+    /// model/budget/temperature overrides cross the transport — never keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport failures, non-success responses, or a
+    /// terminal error event from the server.
+    pub async fn stream_query(
+        &self,
+        request: &QueryRequest,
+        options: &QueryOptions,
+    ) -> CliResult<()> {
+        if self.dry_run {
+            println!(
+                "POST {}/api/v1/query/stream",
+                self.server.trim_end_matches('/')
+            );
+            return Ok(());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()?;
+        let url = format!("{}/api/v1/query/stream", self.server.trim_end_matches('/'));
+        let mut http = client.post(&url).json(&serde_json::json!({
+            "request": request,
+            "options": options,
+        }));
+        if let Some(api_key) = &self.api_key {
+            http = http.bearer_auth(api_key);
+        }
+        let response = http.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("API returned {status}: {}", response.text().await?).into());
+        }
+        let mut buffer = SseBuffer::default();
+        use tokio_stream::StreamExt as _;
+        let mut bytes = response.bytes_stream();
+        while let Some(chunk) = bytes.next().await {
+            let chunk = chunk?;
+            for message in buffer.push(&chunk) {
+                match message {
+                    StreamMessage::Delta(delta) => {
+                        print!("{delta}");
+                        std::io::stdout().flush()?;
+                    }
+                    StreamMessage::Answer(answer) => {
+                        println!();
+                        self.print(&answer)?;
+                        return Ok(());
+                    }
+                    StreamMessage::Error(message) => {
+                        return Err(format!("query stream failed: {message}").into());
+                    }
+                }
+            }
+        }
+        Err("query stream ended without a terminal event".into())
     }
 
     /// Posts a command and returns the decoded result.
@@ -303,6 +367,78 @@ fn read_profile(name: &str) -> CliResult<Option<Profile>> {
 /// Returns the default job identifier type used by `watch`.
 pub type WatchId = Id;
 
+/// One parsed server-sent event from `/api/v1/query/stream`.
+#[derive(Debug, PartialEq)]
+pub enum StreamMessage {
+    /// Partial generation text (display only, never the answer).
+    Delta(String),
+    /// Terminal verified answer.
+    Answer(Value),
+    /// Terminal run failure.
+    Error(String),
+}
+
+/// Buffers an SSE byte stream split across chunks.
+///
+/// Frames end at blank lines; multi-byte characters never contain blank
+/// line bytes, so decoding complete frames is always sound.
+#[derive(Debug, Default)]
+pub struct SseBuffer {
+    pending: Vec<u8>,
+}
+
+impl SseBuffer {
+    /// Feeds bytes, returning every complete event message decoded so far.
+    #[must_use]
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<StreamMessage> {
+        self.pending.extend_from_slice(chunk);
+        let mut messages = Vec::new();
+        while let Some(end) = find_frame_end(&self.pending) {
+            let frame: Vec<u8> = self.pending.drain(..end).collect();
+            for line in String::from_utf8_lossy(&frame).lines() {
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                match value.get("type").and_then(Value::as_str) {
+                    Some("delta") => {
+                        if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                            messages.push(StreamMessage::Delta(delta.to_owned()));
+                        }
+                    }
+                    Some("answer") => {
+                        if let Some(answer) = value.get("answer") {
+                            messages.push(StreamMessage::Answer(answer.clone()));
+                        }
+                    }
+                    Some("error") => {
+                        if let Some(message) = value.get("message").and_then(Value::as_str) {
+                            messages.push(StreamMessage::Error(message.to_owned()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        messages
+    }
+}
+
+/// Finds the end of the first complete SSE frame (bytes through the blank
+/// line), if any.
+fn find_frame_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|index| index + 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +474,32 @@ mod tests {
         assert!(table.contains("urn:example:a"));
         assert!(table.contains("count"));
         assert!(table.contains('2'));
+    }
+
+    #[test]
+    fn sse_buffer_reassembles_split_chunks() {
+        let mut buffer = SseBuffer::default();
+        // First chunk ends mid-frame: no complete message yet.
+        assert!(buffer
+            .push(b"data: {\"type\": \"delta\", \"delta\": \"Ac")
+            .is_empty());
+        let messages = buffer.push(b"me \"}\n\n");
+        assert_eq!(messages, vec![StreamMessage::Delta("Acme ".to_owned())]);
+        // Two frames in one chunk plus a split multi-byte character.
+        let mut buffer = SseBuffer::default();
+        let messages = buffer.push("data: {\"type\": \"delta\", \"delta\": \"caf".as_bytes());
+        assert!(messages.is_empty());
+        let messages = buffer
+            .push("\u{e9}\"}\n\ndata: {\"type\": \"error\", \"message\": \"boom\"}\n\n".as_bytes());
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0], StreamMessage::Delta("caf\u{e9}".to_owned()));
+        assert_eq!(messages[1], StreamMessage::Error("boom".to_owned()));
+        // Terminal answer frames decode to values.
+        let mut buffer = SseBuffer::default();
+        let messages =
+            buffer.push(b"data: {\"type\": \"answer\", \"answer\": {\"answer\": \"hi\"}}\n\n");
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(messages[0], StreamMessage::Answer(_)));
     }
 
     #[test]

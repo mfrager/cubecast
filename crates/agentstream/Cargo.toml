@@ -1,0 +1,23 @@
+[package]
+name = "agentstream"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Sole LLM interface for Cubecast GraphRAG (vendored agentstream v2.0.0 surface)"
+
+[features]
+default = []
+# Builds the standard OpenAI-compatible backend from cubecast `[llm]` config.
+openai-backend = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+futures-core.workspace = true
+tokio-stream.workspace = true
+
+[lints]
+workspace = true

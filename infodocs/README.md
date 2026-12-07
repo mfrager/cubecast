@@ -77,6 +77,7 @@ Rules that hold across the codebase:
 | `ontology-cli` | `onto` remote client, profiles, output formats, shell | [cli.md](cli.md) |
 | `ontology-mcp` | Four MCP tools, access policy, audit, local/remote backends | [mcp-server.md](mcp-server.md) |
 | `tests` | Cross-crate integration suites for every phase | [testing.md](testing.md) |
+| GraphRAG | Deterministic retrieval-to-answer stack, decision/reasoning, runs, systems, transports, hardening | [graphrag/](graphrag/) |
 
 ## Fundamental conventions
 
@@ -221,6 +222,8 @@ Configuration comes from `ONTO_CONFIG`/`--config`, with environment overrides.
 ## Reading guide
 
 Start with [core-domain.md](core-domain.md), then [rdf-storage.md](rdf-storage.md).
+For the GraphRAG integration (retrieval, decision, query/pipeline runs,
+systems, transports, hardening), read [graphrag/](graphrag/) instead.
 Read [multi-graph.md](multi-graph.md) when several store directories are in
 play, and [document-extraction.md](document-extraction.md) for MinerU. For a
 particular interface, read [application-service.md](application-service.md)

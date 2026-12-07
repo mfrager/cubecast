@@ -5,16 +5,20 @@
 //! behaviour as the CLI.
 
 use axum::body::Body;
+use std::convert::Infallible;
+
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ontology_core::command::{
     Command, CommandResult, DocumentCommand, ExternalCommand, JobCommand, OntologyCommand,
-    ProjectCommand, RdfCommand, RegistryCommand, SemanticCommand, TaxonomyCommand,
+    PipelineCommand, ProjectCommand, QueryCommand, QueryOptions, RdfCommand, RegistryCommand,
+    SemanticCommand, TaxonomyCommand,
 };
 use ontology_core::document::ExtractionRequest;
 use ontology_core::error::Error;
@@ -34,6 +38,7 @@ use ontology_core::semantic::{ApplyPolicy, ClassificationOptions, InferenceOptio
 use ontology_core::skos::{Concept, ConceptCollection, ConceptScheme, SkosRelation, TaxonomyQuery};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_stream::StreamExt as _;
 
 use crate::error::ApiError;
 use crate::openapi;
@@ -49,6 +54,28 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/system/metrics", get(metrics))
         .route("/api/v1/config", get(config))
         .route("/api/v1/commands", post(command))
+        .route("/api/v1/query", post(query_command))
+        .route("/api/v1/query/plan", post(query_plan))
+        .route("/api/v1/query/run", post(query_run))
+        .route("/api/v1/query/stream", post(query_stream))
+        .route("/api/v1/query/runs", get(list_query_runs))
+        .route("/api/v1/query/runs/{id}", get(get_query_run))
+        .route("/api/v1/query/runs/{id}/explain", get(explain_query_run))
+        .route("/api/v1/query/runs/{id}/cancel", post(cancel_query_run))
+        .route("/api/v1/query/runs/{id}/resume", post(resume_query_run))
+        .route("/api/v1/pipelines", post(pipeline_command))
+        .route("/api/v1/pipelines/run", post(pipeline_run))
+        .route("/api/v1/pipelines/submit", post(pipeline_submit))
+        .route("/api/v1/pipelines/runs", get(list_pipeline_runs))
+        .route("/api/v1/pipelines/runs/{id}", get(get_pipeline_run))
+        .route(
+            "/api/v1/pipelines/runs/{id}/cancel",
+            post(cancel_pipeline_run),
+        )
+        .route(
+            "/api/v1/pipelines/runs/{id}/resume",
+            post(resume_pipeline_run),
+        )
         .route("/api/v1/documents/extractions", post(document_extract))
         .route("/api/v1/documents/{id}", get(document_get))
         .route("/api/v1/rdf", post(rdf_command))
@@ -397,9 +424,13 @@ async fn status(State(state): State<AppState>) -> std::result::Result<Json<Value
 
 async fn metrics(State(state): State<AppState>) -> Json<Value> {
     let (requests, errors) = state.metrics.snapshot();
+    let (query_runs, query_abstentions, pipeline_runs) = state.metrics.snapshot_graphrag();
     Json(json!({
         "requests": requests,
         "errors": errors,
+        "queryRuns": query_runs,
+        "queryAbstentions": query_abstentions,
+        "pipelineRuns": pipeline_runs,
         "rateLimitPerMinute": state.rate_limit.as_ref().map(|limiter| limiter.limit()),
         "uptimeSeconds": (chrono::Utc::now() - state.started_at).num_seconds(),
     }))
@@ -426,6 +457,279 @@ async fn openapi_document() -> Json<Value> {
 
 async fn command(State(state): State<AppState>, Json(command): Json<Command>) -> ApiResult {
     execute(&state, command).await
+}
+
+async fn query_command(
+    State(state): State<AppState>,
+    Json(command): Json<QueryCommand>,
+) -> ApiResult {
+    execute(&state, Command::Query(command)).await
+}
+
+/// Optional `?limit=&offset=` for run-list endpoints (Phase 12: §38).
+///
+/// Absent values select the service defaults (limit 100, offset 0) and the
+/// service clamps to `limits.max_page_size`, echoing the applied values.
+#[derive(Debug, Default, serde::Deserialize)]
+struct PaginationParams {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QueryPlanBody {
+    request: ontology_core::evidence::QueryRequest,
+    #[serde(default)]
+    features: Option<ontology_core::decision::QuestionFeatures>,
+}
+
+async fn query_plan(State(state): State<AppState>, Json(body): Json<QueryPlanBody>) -> ApiResult {
+    execute(
+        &state,
+        Command::Query(QueryCommand::Plan {
+            request: body.request,
+            features: body.features,
+        }),
+    )
+    .await
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QueryRunBody {
+    request: ontology_core::evidence::QueryRequest,
+    #[serde(default)]
+    options: QueryOptions,
+}
+
+async fn query_run(State(state): State<AppState>, Json(body): Json<QueryRunBody>) -> ApiResult {
+    let result = execute(
+        &state,
+        Command::Query(QueryCommand::Run {
+            request: body.request,
+            options: body.options,
+        }),
+    )
+    .await;
+    // GraphRAG counters (Phase 12: §37): completions split by abstention.
+    if let Ok(Json(CommandResult::Answer(answer))) = &result {
+        state.metrics.record_query_run(answer.is_abstention());
+    }
+    result
+}
+
+/// Explains a stored query run: scope, plan, timing, evidence, and the
+/// abstention reason when the run refused (Phase 12: design §37).
+async fn explain_query_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let explanation = state.service.explain_query(&parse_id(&id)?)?;
+    serde_json::to_value(&explanation)
+        .map(Json)
+        .map_err(ontology_core::error::Error::serialization)
+        .map_err(ApiError::from)
+}
+
+/// One SSE message: partial text, the verified answer, or a failure.
+///
+/// Deltas stream while the pipeline runs; the terminal `answer` (or
+/// `error`) event carries the verified result after `verify` ran.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum QueryStreamEvent {
+    Delta {
+        delta: String,
+    },
+    Answer {
+        answer: Box<ontology_core::query::VerifiedAnswer>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Streams one query run as server-sent events.
+///
+/// Chunk events carry partial generation text for display only; the
+/// terminal event carries the verified answer (or the run failure).
+async fn query_stream(
+    State(state): State<AppState>,
+    Json(body): Json<QueryRunBody>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let (delta_sink, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (event_sink, event_rx) = tokio::sync::mpsc::unbounded_channel::<QueryStreamEvent>();
+    let service = state.service.clone();
+    tokio::spawn(async move {
+        // Forward deltas in order, then report the verified outcome after
+        // every delta has been forwarded.
+        let forward_sink = event_sink.clone();
+        let forward = tokio::spawn(async move {
+            while let Some(delta) = delta_rx.recv().await {
+                let _ = forward_sink.send(QueryStreamEvent::Delta { delta });
+            }
+        });
+        let metrics = state.metrics.clone();
+        let outcome = service
+            .query_run_streaming(&body.request, body.options, delta_sink)
+            .await;
+        if let Ok(answer) = &outcome {
+            metrics.record_query_run(answer.is_abstention());
+        }
+        let _ = forward.await;
+        let event = match outcome {
+            Ok(answer) => QueryStreamEvent::Answer {
+                answer: Box::new(answer),
+            },
+            Err(error) => QueryStreamEvent::Error {
+                message: error.to_string(),
+            },
+        };
+        let _ = event_sink.send(event);
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(event_rx).map(|event| {
+        let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned());
+        Ok(Event::default().data(data))
+    });
+    Sse::new(stream)
+}
+
+async fn list_query_runs(
+    State(state): State<AppState>,
+    Query(pagination): Query<PaginationParams>,
+) -> ApiResult {
+    execute(
+        &state,
+        Command::Query(QueryCommand::List {
+            limit: pagination.limit,
+            offset: pagination.offset,
+        }),
+    )
+    .await
+}
+
+async fn get_query_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    execute(
+        &state,
+        Command::Query(QueryCommand::Get {
+            run_id: parse_id(&id)?,
+        }),
+    )
+    .await
+}
+
+async fn cancel_query_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    execute(
+        &state,
+        Command::Query(QueryCommand::Cancel {
+            run_id: parse_id(&id)?,
+        }),
+    )
+    .await
+}
+
+async fn resume_query_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    execute(
+        &state,
+        Command::Query(QueryCommand::Resume {
+            run_id: parse_id(&id)?,
+        }),
+    )
+    .await
+}
+
+async fn pipeline_command(
+    State(state): State<AppState>,
+    Json(command): Json<PipelineCommand>,
+) -> ApiResult {
+    execute(&state, Command::Pipeline(command)).await
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PipelineRunBody {
+    definition: ontology_core::pipeline::PipelineDefinition,
+    query: ontology_core::evidence::QueryRequest,
+}
+
+async fn pipeline_run(
+    State(state): State<AppState>,
+    Json(body): Json<PipelineRunBody>,
+) -> ApiResult {
+    let result = execute(
+        &state,
+        Command::Pipeline(PipelineCommand::Run {
+            definition: body.definition,
+            query: body.query,
+        }),
+    )
+    .await;
+    if result.is_ok() {
+        state.metrics.record_pipeline_run();
+    }
+    result
+}
+
+async fn pipeline_submit(
+    State(state): State<AppState>,
+    Json(body): Json<PipelineRunBody>,
+) -> ApiResult {
+    let result = execute(
+        &state,
+        Command::Pipeline(PipelineCommand::Submit {
+            definition: body.definition,
+            query: body.query,
+        }),
+    )
+    .await;
+    if result.is_ok() {
+        state.metrics.record_pipeline_run();
+    }
+    result
+}
+
+async fn list_pipeline_runs(
+    State(state): State<AppState>,
+    Query(pagination): Query<PaginationParams>,
+) -> ApiResult {
+    execute(
+        &state,
+        Command::Pipeline(PipelineCommand::List {
+            limit: pagination.limit,
+            offset: pagination.offset,
+        }),
+    )
+    .await
+}
+
+async fn get_pipeline_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    execute(
+        &state,
+        Command::Pipeline(PipelineCommand::Get {
+            run_id: parse_id(&id)?,
+        }),
+    )
+    .await
+}
+
+async fn cancel_pipeline_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    execute(
+        &state,
+        Command::Pipeline(PipelineCommand::Cancel {
+            run_id: parse_id(&id)?,
+        }),
+    )
+    .await
+}
+
+async fn resume_pipeline_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    execute(
+        &state,
+        Command::Pipeline(PipelineCommand::Resume {
+            run_id: parse_id(&id)?,
+        }),
+    )
+    .await
 }
 
 async fn rdf_command(State(state): State<AppState>, Json(command): Json<RdfCommand>) -> ApiResult {
