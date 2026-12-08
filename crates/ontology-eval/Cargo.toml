@@ -1,0 +1,14 @@
+[package]
+name = "ontology-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standardized no-LLM GraphRAG eval harness: registry, exact scoring, stage runner with 50% gate"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[lints]
+workspace = true

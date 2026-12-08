@@ -78,6 +78,7 @@ async fn perform(connection: Connection, action: Action) -> CliResult<()> {
         Action::QueryStream { request, options } => {
             connection.stream_query(&request, &options).await
         }
+        Action::Eval(action) => run_eval_action(&connection, action).await,
         Action::Shell => Err("the shell is already running".into()),
     }
 }
@@ -253,4 +254,106 @@ fn append_history(line: &str) {
 #[allow(dead_code)]
 fn tty() -> bool {
     std::io::stdin().is_terminal()
+}
+
+async fn run_eval_action(connection: &crate::cli::Connection, action: crate::cli::EvalAction) -> CliResult<()> {
+    use crate::cli::EvalAction;
+    use std::collections::HashMap;
+    match action {
+        EvalAction::List => {
+            let specs = ontology_eval::registry();
+            connection.print(&serde_json::to_value(&specs)?)
+        }
+        EvalAction::Fetch { eval, limit, out } => {
+            let Some(spec) = ontology_eval::lookup(&eval) else {
+                return Err(format!("unknown eval `{eval}`; see `onto eval list`").into());
+            };
+            let out = out.unwrap_or_else(|| std::path::PathBuf::from(format!("data/evals/{eval}")));
+            connection.print(&serde_json::json!({
+                "eval": spec.id,
+                "hf_dataset": spec.hf_dataset,
+                "limit": limit,
+                "out": out.display().to_string(),
+                "next": format!("python3 scripts/eval_fetch.py --eval {eval} --limit {limit} --out {}", out.display()),
+                "note": "fetch runs offline from this CLI; the python helper uses the HF datasets library (no LLM).",
+            }))
+        }
+        EvalAction::Run { eval, stage, gold, pred, report } => {
+            let Some(spec) = ontology_eval::lookup(&eval) else {
+                return Err(format!("unknown eval `{eval}`; see `onto eval list`").into());
+            };
+            let Some(stage) = ontology_eval::EvalStage::parse(&stage) else {
+                return Err(format!("unknown stage `{stage}`; use sample10|sample100|full|final").into());
+            };
+            let gold_rows = read_answer_file(&gold)?;
+            let pred_rows = read_answer_file(&pred)?;
+            let pred_by_id: HashMap<String, Vec<String>> =
+                pred_rows.into_iter().collect();
+            let mut pairs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+            let mut ordered = gold_rows;
+            ordered.sort_by(|a, b| a.0.cmp(&b.0));
+            let cap = stage.limit().unwrap_or(usize::MAX);
+            for (id, gold_answers) in ordered.into_iter().take(cap) {
+                let pred_answers = pred_by_id.get(&id).cloned().unwrap_or_default();
+                pairs.push((gold_answers, pred_answers));
+            }
+            let refs: Vec<(&[String], &[String])> =
+                pairs.iter().map(|(g, pr)| (g.as_slice(), pr.as_slice())).collect();
+            let (correct, _) = ontology_eval::score_batch(&refs);
+            let report_value = ontology_eval::build_report(&spec, stage, correct, pairs.len());
+            let json = serde_json::to_value(&report_value)?;
+            if let Some(path) = report {
+                std::fs::write(&path, serde_json::to_string_pretty(&json)?)?;
+                eprintln!("wrote {}", path.display());
+            }
+            connection.print(&json)?;
+            if !report_value.passed {
+                return Err(format!(
+                    "eval `{eval}` stage `{}` below gate: {:.1}% < 50%; fix problems and re-run before advancing",
+                    report_value.stage,
+                    report_value.accuracy * 100.0
+                )
+                .into());
+            }
+            Ok(())
+        }
+        EvalAction::Gate { report } => {
+            let text = std::fs::read_to_string(&report)?;
+            let value: serde_json::Value = serde_json::from_str(&text)?;
+            let accuracy = value.get("accuracy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let passed = ontology_eval::passes_gate(accuracy);
+            connection.print(&serde_json::json!({ "report": report.display().to_string(), "accuracy": accuracy, "threshold": ontology_eval::PASS_THRESHOLD, "passed": passed }))?;
+            if !passed {
+                return Err(format!("gate failed: {:.1}% < 50%", accuracy * 100.0).into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn read_answer_file(path: &std::path::Path) -> CliResult<Vec<(String, Vec<String>)>> {
+    let text = std::fs::read_to_string(path)?;
+    let mut rows = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line)
+            .map_err(|e| format!("{}:{}: {e}", path.display(), lineno + 1))?;
+        let id = value
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{}:{}: missing string `id`", path.display(), lineno + 1))?
+            .to_owned();
+        let answers = if let Some(list) = value.get("answers").and_then(|v| v.as_array()) {
+            list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+        } else if let Some(single) = value.get("answer").and_then(|v| v.as_str()) {
+            vec![single.to_owned()]
+        } else {
+            Vec::new()
+        };
+        rows.push((id, answers));
+    }
+    Ok(rows)
 }

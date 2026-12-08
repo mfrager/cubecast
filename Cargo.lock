@@ -1487,6 +1487,7 @@ dependencies = [
  "ontology-api",
  "ontology-application",
  "ontology-core",
+ "ontology-eval",
  "ontology-rdf",
  "reqwest",
  "serde",
@@ -1563,6 +1564,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ontology-eval"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ontology-graph"
 version = "0.1.0"
 dependencies = [
@@ -1613,6 +1623,7 @@ dependencies = [
  "ontology-core",
  "ontology-document",
  "ontology-embedding",
+ "ontology-eval",
  "ontology-graph",
  "ontology-import",
  "ontology-inference",

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 ontology-core.workspace = true
 ontology-api.workspace = true
+ontology-eval.workspace = true
 clap.workspace = true
 chrono.workspace = true
 reqwest.workspace = true

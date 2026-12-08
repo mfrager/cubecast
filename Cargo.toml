@@ -21,6 +21,7 @@ members = [
     "crates/ontology-api",
     "crates/ontology-cli",
     "crates/ontology-mcp",
+    "crates/ontology-eval",
     "tests",
 ]
 
@@ -93,6 +94,7 @@ ontology-application = { path = "crates/ontology-application" }
 ontology-api = { path = "crates/ontology-api" }
 ontology-cli = { path = "crates/ontology-cli" }
 ontology-mcp = { path = "crates/ontology-mcp" }
+ontology-eval = { path = "crates/ontology-eval" }
 agentstream = { version = "=2.0.0", path = "crates/agentstream" }
 
 # Dev / test helpers

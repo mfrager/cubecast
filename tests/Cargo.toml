@@ -23,6 +23,7 @@ ontology-application.workspace = true
 ontology-api.workspace = true
 ontology-cli.workspace = true
 ontology-mcp.workspace = true
+ontology-eval.workspace = true
 cubecast.workspace = true
 axum.workspace = true
 tower.workspace = true

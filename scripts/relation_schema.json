@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "kb": "camazlucas/MetaQA kb/kb.txt",
+  "note": "One entry per KB predicate. Adding QALD/LC-QuAD = new schema file, no code change.",
+  "predicates": [
+    {
+      "predicate": "starred_actors",
+      "description": "which actors star in or appear in a film",
+      "aliases": ["actor", "actors", "starred", "star", "stars", "starring", "appear", "appears", "appeared", "cast", "played", "player"],
+      "domain": "Film",
+      "range": "Person"
+    },
+    {
+      "predicate": "directed_by",
+      "description": "who directed a film, the director of a film",
+      "aliases": ["director", "directed", "direct", "directs", "direction", "filmmaker", "filmed"],
+      "domain": "Film",
+      "range": "Person"
+    },
+    {
+      "predicate": "written_by",
+      "description": "who wrote a film, writer author creator of the film script screenplay story",
+      "aliases": ["writer", "written", "wrote", "write", "writes", "writing", "author", "creator", "script", "screenplay", "screenwriter", "story"],
+      "domain": "Film",
+      "range": "Person"
+    },
+    {
+      "predicate": "in_language",
+      "description": "what language a film is in",
+      "aliases": ["language", "languages", "spoken", "tongue", "dubbed"],
+      "domain": "Film",
+      "range": "Language"
+    },
+    {
+      "predicate": "has_genre",
+      "description": "what genre or sort or kind or type of film",
+      "aliases": ["genre", "genres", "sort", "kind", "type", "category", "categories"],
+      "domain": "Film",
+      "range": "Genre"
+    },
+    {
+      "predicate": "has_tags",
+      "description": "tags topics words terms applicable to a film, what a film is about, how a film can be described",
+      "aliases": ["tag", "tags", "describe", "described", "description", "topic", "topics", "words", "word", "terms", "term", "applicable", "about", "theme", "themes", "keyword", "keywords"],
+      "domain": "Film",
+      "range": "Tag"
+    },
+    {
+      "predicate": "release_year",
+      "description": "what year a film was released, release date",
+      "aliases": ["year", "release", "released", "date", "when", "premiere", "premiered", "aired"],
+      "domain": "Film",
+      "range": "Year"
+    }
+  ]
+}

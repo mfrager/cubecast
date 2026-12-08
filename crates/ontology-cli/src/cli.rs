@@ -184,6 +184,12 @@ pub enum CommandArgs {
         #[command(subcommand)]
         command: PipelineCliArgs,
     },
+    /// Standardized GraphRAG eval harness (phases E1-E4, extensible).
+    Eval {
+        /// Operation.
+        #[command(subcommand)]
+        command: EvalArgs,
+    },
     /// Interactive persistent session.
     Shell,
 }
@@ -1121,6 +1127,61 @@ pub enum JobArgs {
     },
 }
 
+/// GraphRAG eval operations (registry-driven; adding a benchmark adds a spec, not grammar).
+#[derive(Debug, Subcommand)]
+pub enum EvalArgs {
+    /// List registered evals (id, HF dataset, metric, paper).
+    List,
+    /// Print the fetch command for an eval (HF -> normalized gold.jsonl).
+    Fetch {
+        /// Eval id from `onto eval list`.
+        #[arg(long)]
+        eval: String,
+        /// Record cap (0 = full).
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Output directory.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Score predictions against gold (exact, no LLM) and write a report.
+    Run {
+        /// Eval id.
+        #[arg(long)]
+        eval: String,
+        /// Stage: sample10 | sample100 | full | final.
+        #[arg(long, default_value = "sample10")]
+        stage: String,
+        /// Normalized gold.jsonl path.
+        #[arg(long)]
+        gold: PathBuf,
+        /// Predictions jsonl path.
+        #[arg(long)]
+        pred: PathBuf,
+        /// Where to write the report JSON.
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Enforce the 50% promotion gate on a report (exit nonzero on failure).
+    Gate {
+        /// Report JSON from `onto eval run`.
+        report: PathBuf,
+    },
+}
+
+/// Local eval action (no server round-trip).
+#[derive(Debug)]
+pub enum EvalAction {
+    /// Print the eval registry.
+    List,
+    /// Print fetch instructions.
+    Fetch { eval: String, limit: usize, out: Option<PathBuf> },
+    /// Score gold vs pred.
+    Run { eval: String, stage: String, gold: PathBuf, pred: PathBuf, report: Option<PathBuf> },
+    /// Check a report against the 50% gate.
+    Gate { report: PathBuf },
+}
+
 /// What the CLI should do after parsing.
 #[derive(Debug)]
 pub enum Action {
@@ -1153,6 +1214,8 @@ pub enum Action {
     Server(ServerArgs),
     /// Print the resolved configuration.
     Config,
+    /// Local GraphRAG eval harness (no server round-trip).
+    Eval(EvalAction),
     /// Start the interactive shell.
     Shell,
 }
@@ -1555,6 +1618,7 @@ pub fn action(args: CommandArgs) -> CliResult<Action> {
         CommandArgs::Registry { command } => return registry_action(command),
         CommandArgs::Project { command } => Invocation::new(project_command(command)?),
         CommandArgs::Query { command } => return query_action(command),
+        CommandArgs::Eval { command } => return eval_action(command),
         CommandArgs::Pipeline { command } => Invocation::new(pipeline_command(command)?),
         CommandArgs::Import(args) => Invocation::new(import_command(args)?),
         CommandArgs::Export(args) => {
@@ -1564,6 +1628,17 @@ pub fn action(args: CommandArgs) -> CliResult<Action> {
         CommandArgs::Job { command } => return job_action(command),
     };
     Ok(Action::Command(invocation))
+}
+
+fn eval_action(command: EvalArgs) -> CliResult<Action> {
+    match command {
+        EvalArgs::List => Ok(Action::Eval(EvalAction::List)),
+        EvalArgs::Fetch { eval, limit, out } => Ok(Action::Eval(EvalAction::Fetch { eval, limit, out })),
+        EvalArgs::Run { eval, stage, gold, pred, report } => {
+            Ok(Action::Eval(EvalAction::Run { eval, stage, gold, pred, report }))
+        }
+        EvalArgs::Gate { report } => Ok(Action::Eval(EvalAction::Gate { report })),
+    }
 }
 
 fn registry_action(command: RegistryArgs) -> CliResult<Action> {
